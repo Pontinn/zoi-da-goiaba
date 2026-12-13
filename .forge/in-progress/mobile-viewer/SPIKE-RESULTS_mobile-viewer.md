@@ -211,3 +211,30 @@ Decisao do orquestrador (sessao 3): a regra da M4 vale para este cenario. A spec
 | apos 5x sala inalcancavel | 1 | 0 | 1 | 0 | 0 |
 
 - Fato: depois do warmUp as duas series ficam IGUAIS a base em udp, tcpOther (0), rtcAlive e wsAlive. Cenario verde; 3.4 fechada.
+
+### D20 - prova do mecanismo da mensagem perdida na corrida (Feature 5.1b, sessao 4)
+
+Instrumentacao (permanente, sem mudar comportamento): `Mesh.stats()` (`raceSwitches`, `resentOnSwitch`, `duplicatesDropped`, `raceLogOverflow`, `pendingRaceLog`) e `Mesh.raceTrace()` (anel de `MESH_RACE_TRACE_MAX` = 200 eventos `attach/open/promote/discard/down/write/recv`; `write`/`recv` so com 2+ links ou fora do ativo), expostos em `__zoiDebug.meshStats/meshTrace`, e `__zoiDebug.effectCounts` (contagem de `playSound`/`showToast` por chave). `dumpStall` grava `meshStats` e `meshTrace` de cada instancia.
+
+Unit de caracterizacao (`mesh.test.ts`, describe `mesh / D20 mensagem escrita no link que perde o desempate`), dois `Mesh` reais ligados por pares de fakes com modelo do `close()` sem flush: com o roteiro do log da sessao 3, B recebe 0 TX_START e `lost === 1` (L1 fechado, L2 ativo dos dois lados, `raceSwitches === 1`, trilha de C com `write TX_START` em `outgoing` antes do `discard outgoing`); variante com a entrega antes do fechamento: B recebe 1 TX_START.
+
+E2e `D20: quem entra sempre ve a transmissao ja no ar (40 entradas)` em MODO MEDICAO (`ZOI_E2E_D20_MEASURE=1`, `--retries=0`), codigo da 5.1b sem conserto, execucao de 2026-12-13 17:37-17:46 (8,0 min com 3 paradas de ate 90 s cada; sem paradas a serie leva cerca de 4 min). C = dono (Pontin) transmitindo, A = membro (Caio) transmitindo, B = medido (Bruna).
+
+- 40 entradas, 3 paradas (voltas 17, 24 e 37): nas 3 faltou a transmissao de A (Caio, transmissor MEMBRO), nunca apareceu em 90 s; nas 3 a de C estava la (a latencia gravada de C nessas voltas, cerca de 105 s, e artefato da ordem de espera do roteiro: a de A e esperada primeiro). Nas 37 voltas sem parada as duas miniaturas apareceram em 198 ms (mediana) e 273 ms (pior caso) depois do fim do `joinRoom`.
+- Troca de link (`raceSwitches`, somando A, B e C) em 28 das 40 voltas (64 trocas no total): a corrida e frequente, a perda acontece numa fracao delas.
+- B: delta de `sound:transmitting` = 2 em todas as voltas menos as 3 paradas (1). A e C: 0 som e 0 toast repetidos em todas as voltas (RF-B22 ja verde hoje).
+- D19 de B a cada 10 voltas (udp / tcpOther / rtcAlive / wsAlive): base 1/0/0/0; voltas 10, 20, 30 e 40 todas 1/0/0/0. A e C no fim: A 13/0/3/1 -> 12/0/3/1, C 13/0/3/2 -> 12/0/3/2 (igual ou abaixo da base).
+
+Paradas classificadas pela regra escrita do passo 8 (trilha do transmissor que faltou, filtrada pelo peerId de B daquela volta; trilha de B filtrada pelo transmissor, so a volta atual):
+
+| Volta | Faltou | Trilha do transmissor (A) para B | Trilha de B para A | `recv TX_START` em B | Classe |
+|---|---|---|---|---|---|
+| 17 | Caio (A) | `open outgoing (active=none, preferido incoming)` -> `promote outgoing [TX_START]` -> `write outgoing TX_START` -> `open incoming` -> `promote incoming []` -> `discard outgoing` | `open incoming (preferido outgoing)` -> `promote incoming [HELLO]` -> `write incoming HELLO` -> `open outgoing` -> `promote outgoing []` -> `discard incoming` | nao | H |
+| 24 | Caio (A) | igual, com `promote outgoing [TX_START, QUALITY_UPDATE]` e os 2 `write` no outgoing antes do `discard outgoing` | igual a volta 17 | nao | H |
+| 37 | Caio (A) | igual a volta 17 | igual a volta 17 | nao | H |
+
+- Nas 3: o TX_START foi escrito no link de saida de A (= link de entrada de B), que abriu primeiro dos dois lados; o outro link abriu logo depois, o desempate convergiu nos dois lados para o outro link e os dois descartaram o link onde o TX_START estava. B nao registrou `recv TX_START` de A. Exatamente o mecanismo da hipotese D20.
+- Fato lateral: nas voltas 17 e 37 a trilha de A registra `recv outgoing HELLO` DEPOIS do `discard outgoing` (o HELLO de B chegou pelo link ja descartado). Nao muda a classificacao.
+- Nenhuma parada X1, X2 ou X3.
+
+Decisao pela regra do passo 8: so (H) -> hipotese CONFIRMADA; seguir para 5.1c e 5.1d. Dumps: `test-results/net-probe/d20-stall-17.json`, `d20-stall-24.json`, `d20-stall-37.json` e `d20-joins.json` (gitignored).

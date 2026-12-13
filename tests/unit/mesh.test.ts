@@ -448,3 +448,122 @@ describe('mesh / fan-out seletivo por destinatario', () => {
     expect(late.sent).toHaveLength(1)
   })
 })
+
+// D20 (5.1b): caracterizacao da perda. Modelo do `close()` sem flush do PeerJS
+// (`bundler.mjs:1185-1210`, `:818-829`): quem fecha para de ler e o PC fecha,
+// entao o que estava em transito no link fechado nao chega.
+interface PhysicalLink {
+  pump(): void
+  lost(): number
+}
+
+function pairLink(a: FakeConnection, b: FakeConnection): PhysicalLink {
+  const inFlight: { to: FakeConnection; payload: unknown }[] = []
+  let lost = 0
+  const wire = (from: FakeConnection, to: FakeConnection): void => {
+    const send = from.send.bind(from)
+    from.send = (payload: unknown): void => {
+      send(payload)
+      inFlight.push({ to, payload })
+    }
+    const close = from.close.bind(from)
+    from.close = (options?: { flush?: boolean }): void => {
+      close(options)
+      if (!to.closed) to.close()
+    }
+  }
+  wire(a, b)
+  wire(b, a)
+  return {
+    pump: () => {
+      for (const item of inFlight.splice(0)) {
+        if (a.closed || b.closed) lost += 1
+        else item.to.emit('data', item.payload)
+      }
+    },
+    lost: () => lost
+  }
+}
+
+describe('mesh / D20 mensagem escrita no link que perde o desempate', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const txStart = {
+    type: 'TX_START',
+    payload: {
+      txId: 'tx-c',
+      presetId: 'p720_30',
+      hasAudio: false,
+      sourceKind: 'screen',
+      sourceLabel: 'Tela 1',
+      startedAt: 1_000
+    }
+  } as const
+
+  /** C (preferido incoming) e B (preferido outgoing), L1 = C.out <-> B.in, L2 = B.out <-> C.in. */
+  function race() {
+    const c = makeMesh('ccc')
+    const b = makeMesh('bbb')
+    const cOut = new FakeConnection('bbb', 'C.out')
+    const cIn = new FakeConnection('bbb', 'C.in')
+    const bOut = new FakeConnection('ccc', 'B.out')
+    const bIn = new FakeConnection('ccc', 'B.in')
+    const l1 = pairLink(cOut, bIn)
+    const l2 = pairLink(bOut, cIn)
+    c.attach(cOut, 'outgoing')
+    c.attach(cIn, 'incoming')
+    b.attach(bOut, 'outgoing')
+    b.attach(bIn, 'incoming')
+    return { c, b, cOut, cIn, bOut, bIn, l1, l2 }
+  }
+
+  it('caracterizacao: o TX_START escrito no link que perde se perde (comportamento atual)', () => {
+    const { c, b, cOut, cIn, bOut, bIn, l1, l2 } = race()
+    cOut.fire()
+    bIn.fire()
+    c.mesh.send('bbb', txStart as never)
+    cIn.fire()
+    bOut.fire()
+    l1.pump()
+    l2.pump()
+
+    expect(b.messages.filter((message) => message.type === 'TX_START')).toHaveLength(0)
+    expect(l1.lost()).toBe(1)
+    expect(cOut.closed && bIn.closed).toBe(true)
+    expect(cIn.closed || bOut.closed).toBe(false)
+    expect(c.mesh.isOpen('bbb') && b.mesh.isOpen('ccc')).toBe(true)
+    expect(c.mesh.stats().raceSwitches).toBe(1)
+
+    const trace = c.mesh.raceTrace()
+    const written = trace.findIndex(
+      (event) =>
+        event.kind === 'write' && event.direction === 'outgoing' && event.detail === 'TX_START'
+    )
+    const discarded = trace.findIndex(
+      (event) => event.kind === 'discard' && event.direction === 'outgoing'
+    )
+    expect(written).toBeGreaterThanOrEqual(0)
+    expect(discarded).toBeGreaterThan(written)
+  })
+
+  it('variante: entregue antes do fechamento, o TX_START chega (o modelo so perde em transito)', () => {
+    const { c, b, cOut, cIn, bOut, bIn, l1, l2 } = race()
+    cOut.fire()
+    bIn.fire()
+    c.mesh.send('bbb', txStart as never)
+    l1.pump()
+    cIn.fire()
+    bOut.fire()
+    l1.pump()
+    l2.pump()
+
+    expect(b.messages.filter((message) => message.type === 'TX_START')).toHaveLength(1)
+    expect(l1.lost()).toBe(0)
+  })
+})

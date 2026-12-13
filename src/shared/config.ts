@@ -30,6 +30,13 @@ export const MESH_CONNECT_RETRY_INTERVAL_MS = 5_000
 export const MESH_RACE_GRACE_MS = 1_500
 
 /**
+ * Trilha da corrida de direcao do mesh (D20): ultimos eventos guardados em
+ * memoria, so para diagnostico (`__zoiDebug.meshTrace`). Ao passar do teto o
+ * mais antigo sai.
+ */
+export const MESH_RACE_TRACE_MAX = 200
+
+/**
  * Fechamento de link do mesh com `flush`: o PeerJS so envia o aviso de
  * fechamento e NAO fecha localmente (o outro lado e quem fecha). Se o outro
  * lado nao responder (caiu sem sair), o link e fechado localmente depois desta

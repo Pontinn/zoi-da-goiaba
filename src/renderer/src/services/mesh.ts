@@ -9,7 +9,7 @@
 // attach (regra antiga) fazia o app insistir justamente na direcao quebrada. A
 // regra agora e "primeira que ABRIR vence": as duas ficam vivas ate uma abrir.
 import type { DataConnection } from 'peerjs'
-import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS } from '@shared/config'
+import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS, MESH_RACE_TRACE_MAX } from '@shared/config'
 import {
   createEnvelope,
   validateEnvelope,
@@ -30,6 +30,24 @@ export interface MeshCallbacks {
 }
 
 export type MeshDirection = 'outgoing' | 'incoming'
+
+/** Contadores da corrida de direcao (D20), expostos em `__zoiDebug.meshStats`. */
+export interface MeshStats {
+  raceSwitches: number
+  resentOnSwitch: number
+  duplicatesDropped: number
+  raceLogOverflow: number
+  pendingRaceLog: number
+}
+
+/** Um evento da trilha curta da corrida (D20), so para diagnostico. */
+export interface MeshRaceEvent {
+  at: number
+  peer: string
+  kind: 'attach' | 'open' | 'promote' | 'discard' | 'down' | 'write' | 'recv'
+  direction: MeshDirection
+  detail: string
+}
 
 /** Uma conexao fisica candidata a virar o link do par. */
 interface MeshLink {
@@ -57,6 +75,15 @@ export class Mesh {
   /** Fechamentos locais agendados depois do `flush` (C2), por conexao. */
   private readonly hardCloseTimers = new Map<DataConnection, ReturnType<typeof setTimeout>>()
   private selfPeerId = ''
+  private readonly counters: MeshStats = {
+    raceSwitches: 0,
+    resentOnSwitch: 0,
+    duplicatesDropped: 0,
+    raceLogOverflow: 0,
+    pendingRaceLog: 0
+  }
+  /** Anel com os ultimos eventos da corrida (teto `MESH_RACE_TRACE_MAX`). */
+  private readonly trace: MeshRaceEvent[] = []
 
   constructor(private readonly callbacks: MeshCallbacks) {}
 
@@ -82,6 +109,37 @@ export class Mesh {
 
   has(peerId: string): boolean {
     return this.entries.has(peerId)
+  }
+
+  /** Copia dos contadores da corrida de direcao (D20). */
+  stats(): MeshStats {
+    return { ...this.counters }
+  }
+
+  /** Copia da trilha curta da corrida de direcao (D20). */
+  raceTrace(): MeshRaceEvent[] {
+    return this.trace.map((event) => ({ ...event }))
+  }
+
+  private record(
+    peerId: string,
+    kind: MeshRaceEvent['kind'],
+    direction: MeshDirection,
+    detail: string
+  ): void {
+    this.trace.push({ at: Date.now(), peer: shortPeerId(peerId), kind, direction, detail })
+    if (this.trace.length > MESH_RACE_TRACE_MAX) this.trace.shift()
+  }
+
+  /** So registra escrita/leitura durante a corrida (2+ links) ou fora do ativo. */
+  private inRace(entry: MeshEntry, link: MeshLink): boolean {
+    return entry.links.length > 1 || link !== entry.active
+  }
+
+  private typeOf(envelope: unknown): string {
+    if (typeof envelope !== 'object' || envelope === null) return '?'
+    const type = (envelope as Record<string, unknown>)['type']
+    return typeof type === 'string' ? type : '?'
   }
 
   /**
@@ -122,6 +180,7 @@ export class Mesh {
       )
     }
     entry.links.push(link)
+    this.record(peerId, 'attach', direction, `links=${entry.links.length}`)
 
     connection.on('open', () => this.handleLinkOpen(peerId, link))
 
@@ -130,6 +189,10 @@ export class Mesh {
       if (!result.ok) {
         this.callbacks.onInvalid(peerId, result.reason)
         return
+      }
+      const current = this.entries.get(peerId)
+      if (current && this.inRace(current, link)) {
+        this.record(peerId, 'recv', link.direction, result.message.type)
       }
       this.callbacks.onMessage(result.from, result.message)
     })
@@ -150,6 +213,12 @@ export class Mesh {
       link.connection.close()
       return
     }
+    this.record(
+      peerId,
+      'open',
+      link.direction,
+      `active=${entry.active?.direction ?? 'none'} preferred=${this.preferredDirection(peerId)}`
+    )
     link.open = true
 
     if (entry.active === null) {
@@ -164,6 +233,7 @@ export class Mesh {
     const preferred = this.preferredDirection(peerId)
     if (entry.active.direction !== preferred && link.direction === preferred) {
       const loser = entry.active
+      this.counters.raceSwitches += 1
       this.promote(peerId, entry, link)
       this.discard(entry, loser)
       return
@@ -174,7 +244,12 @@ export class Mesh {
   /** Torna `link` o canal ativo do par e escoa a fila acumulada. */
   private promote(peerId: string, entry: MeshEntry, link: MeshLink): void {
     entry.active = link
-    for (const payload of entry.queue.splice(0)) {
+    const flushed = entry.queue.splice(0)
+    this.record(peerId, 'promote', link.direction, flushed.map((p) => this.typeOf(p)).join(','))
+    for (const payload of flushed) {
+      if (this.inRace(entry, link)) {
+        this.record(peerId, 'write', link.direction, this.typeOf(payload))
+      }
       this.write(link, payload)
     }
     if (entry.announced) return
@@ -200,6 +275,7 @@ export class Mesh {
   /** Fecha uma conexao PERDEDORA sem mexer no estado do par. */
   private discard(entry: MeshEntry, link: MeshLink): void {
     if (link === entry.active) return
+    this.record(link.connection.peer, 'discard', link.direction, `open=${link.open}`)
     entry.links = entry.links.filter((current) => current !== link)
     link.disposeIce()
     link.connection.close()
@@ -209,6 +285,7 @@ export class Mesh {
   private handleLinkDown(peerId: string, link: MeshLink): void {
     const entry = this.entries.get(peerId)
     if (!entry || !entry.links.includes(link)) return
+    this.record(peerId, 'down', link.direction, `active=${entry.active === link}`)
     link.open = false
     link.disposeIce()
     entry.links = entry.links.filter((current) => current !== link)
@@ -266,6 +343,9 @@ export class Mesh {
     if (!active || !active.connection.open) {
       entry.queue.push(envelope)
       return
+    }
+    if (this.inRace(entry, active)) {
+      this.record(active.connection.peer, 'write', active.direction, this.typeOf(envelope))
     }
     this.write(active, envelope)
   }

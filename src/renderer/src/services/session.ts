@@ -43,7 +43,7 @@ import {
 } from '../core/room-state'
 import { describeCodecProbe, getLocalDecodeCodecs } from './codec-capabilities'
 import { describeConnectionState, observePeerJsIce, shortPeerId } from './ice-diagnostics'
-import { Mesh } from './mesh'
+import { Mesh, type MeshRaceEvent, type MeshStats } from './mesh'
 import {
   PeerManager,
   DoorRegistrationCancelledError,
@@ -199,6 +199,9 @@ function onSystemResume(listener: () => void): (() => void) | null {
   return api?.system?.onResume?.(listener) ?? null
 }
 
+/** Teto de chaves do contador de efeitos de diagnostico (D20). */
+const EFFECT_COUNT_KEYS_MAX = 200
+
 const noopCursorHooks: CursorHooks = {
   onCursorMessage: () => {},
   reset: () => {}
@@ -255,6 +258,8 @@ export class Session {
 
   private readonly peerManager: PeerManager
   private readonly mesh: Mesh
+  /** Diagnostico (D20): contagem de efeitos de som/toast por chave. */
+  private readonly effectCounts = new Map<string, number>()
   private readonly reconnection: ReconnectionManager
   private readonly statsMonitor: StatsMonitor
 
@@ -407,6 +412,27 @@ export class Session {
         status: transmission.status
       }))
     }
+  }
+
+  /** Diagnostico: contadores da corrida de direcao do mesh (D20). */
+  debugMeshStats(): MeshStats {
+    return this.mesh.stats()
+  }
+
+  /** Diagnostico: trilha curta da corrida de direcao do mesh (D20). */
+  debugMeshTrace(): MeshRaceEvent[] {
+    return this.mesh.raceTrace()
+  }
+
+  /** Diagnostico: quantas vezes cada som/toast foi disparado (D20, RF-B22). */
+  debugEffectCounts(): Record<string, number> {
+    return Object.fromEntries(this.effectCounts)
+  }
+
+  private countEffect(key: string): void {
+    const current = this.effectCounts.get(key)
+    if (current !== undefined) this.effectCounts.set(key, current + 1)
+    else if (this.effectCounts.size < EFFECT_COUNT_KEYS_MAX) this.effectCounts.set(key, 1)
   }
 
   setMediaHooks(hooks: MediaHooks): void {
@@ -1063,9 +1089,11 @@ export class Session {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'playSound':
+          this.countEffect(`sound:${effect.sound}`)
           playSound(effect.sound)
           break
         case 'showToast':
+          this.countEffect(`toast:${effect.text}`)
           this.emitToast(effect.tone, effect.text)
           break
         case 'send':
@@ -1333,6 +1361,11 @@ if (typeof window !== 'undefined') {
     // Sonda de portas: resumo da sala para registrar a evidencia de uma parada
     // de cenario (quem esta no roster, quais transmissoes e quais links abertos).
     roomSummary: () => session.debugRoomSummary(),
+    // D20: contadores e trilha da corrida de direcao do mesh e contagem de
+    // efeitos (som/toast) para provar entrega sem duplicata.
+    meshStats: () => session.debugMeshStats(),
+    meshTrace: () => session.debugMeshTrace(),
+    effectCounts: () => session.debugEffectCounts(),
     // Sonda de portas (M3, S1): disca pelo MESMO caminho do mesh para um peerId
     // qualquer (inexistente no teste). So dentro de sala.
     dial: (peerId: string): boolean => session.debugDial(peerId),

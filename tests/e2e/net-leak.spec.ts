@@ -138,9 +138,73 @@ async function dumpStall(name: string, instances: ZoiInstance[]): Promise<void> 
       .evaluate('window.__zoiDebug?.roomSummary?.() ?? null')
       .catch((error: unknown) => `falha: ${String(error)}`)
     const census = await readNetCensus(instance).catch(() => null)
-    dump[instance.label] = { summary, census, consoleLines: instance.consoleLines }
+    // D20: contadores e trilha da corrida de direcao do mesh.
+    const meshStats = await instance.page
+      .evaluate('window.__zoiDebug?.meshStats?.() ?? null')
+      .catch(() => null)
+    const meshTrace = await instance.page
+      .evaluate('window.__zoiDebug?.meshTrace?.() ?? null')
+      .catch(() => null)
+    dump[instance.label] = {
+      summary,
+      census,
+      meshStats,
+      meshTrace,
+      consoleLines: instance.consoleLines
+    }
   }
   writeSeries(name, dump)
+}
+
+/** Entradas do cenario D20 (AC-B14). */
+const D20_JOINS = Number(process.env['ZOI_E2E_D20_JOINS'] ?? '40') || 40
+/** Modo medicao da prova 5.1b: parada e registrada e a serie continua. */
+const D20_MEASURE = process.env['ZOI_E2E_D20_MEASURE'] === '1'
+/** Prazo para quem entra ver uma transmissao que ja estava no ar. */
+const TX_VISIBLE_AFTER_JOIN_MS = 15_000
+
+type MeshStatsRead = Record<string, number> | null
+
+async function readMeshStats(instance: ZoiInstance): Promise<MeshStatsRead> {
+  return (await instance.page
+    .evaluate('window.__zoiDebug?.meshStats?.() ?? null')
+    .catch(() => null)) as MeshStatsRead
+}
+
+async function readEffectCounts(instance: ZoiInstance): Promise<Record<string, number>> {
+  return ((await instance.page
+    .evaluate('window.__zoiDebug?.effectCounts?.() ?? null')
+    .catch(() => null)) ?? {}) as Record<string, number>
+}
+
+function effectDelta(
+  before: Record<string, number>,
+  after: Record<string, number>,
+  key: string
+): number {
+  return (after[key] ?? 0) - (before[key] ?? 0)
+}
+
+function statsDelta(before: MeshStatsRead, after: MeshStatsRead): MeshStatsRead {
+  if (before === null || after === null) return null
+  const delta: Record<string, number> = {}
+  for (const key of Object.keys(after)) delta[key] = (after[key] ?? 0) - (before[key] ?? 0)
+  return delta
+}
+
+/** Transmissoes remotas no estado de `instance`, por peerId do transmissor. */
+async function remoteTransmissionsByPeer(instance: ZoiInstance): Promise<Record<string, number>> {
+  const summary = (await instance.page.evaluate('window.__zoiDebug?.roomSummary?.() ?? null')) as {
+    selfPeerId: string
+    transmissions: { peerId: string }[]
+  } | null
+  const counts: Record<string, number> = {}
+  if (!summary) return counts
+  for (const transmission of summary.transmissions) {
+    if (transmission.peerId === summary.selfPeerId) continue
+    counts[transmission.peerId] = (counts[transmission.peerId] ?? 0) + 1
+  }
+  return counts
 }
 
 /** Tenta entrar `attempts` vezes num codigo que deve FALHAR, pela UI real. */
@@ -260,6 +324,178 @@ test.describe('sonda de portas (D19)', () => {
     const firstAfter = series[0]
     const lastAfter = series[series.length - 1]
     if (firstAfter && lastAfter) expectSameAs('ciclo final x ciclo 1', lastAfter, firstAfter)
+  })
+
+  test('D20: quem entra sempre ve a transmissao ja no ar (40 entradas)', async () => {
+    test.setTimeout(40 * 60_000)
+    const code = uniqueRoomCode('leak-d20')
+    const owner = await open('C', OWNER)
+    const member = await open('A', SECOND_TX)
+    const probed = await open('B', PROBED)
+    const transmitters: Array<{ instance: ZoiInstance; nick: string }> = [
+      { instance: member, nick: SECOND_TX },
+      { instance: owner, nick: OWNER }
+    ]
+
+    await createRoom(owner, code)
+    await joinRoom(member, code)
+    await expectRoster(owner, [OWNER, SECOND_TX])
+    await startTransmission(owner)
+    await startTransmission(member)
+
+    // warmUp: uma volta de B descartada (recursos do primeiro uso de WebRTC).
+    await joinRoom(probed, code)
+    await expectRoster(probed, [OWNER, SECOND_TX, PROBED])
+    for (const { nick } of transmitters) {
+      await expect(probed.page.getByTestId('stream-thumb').filter({ hasText: nick })).toHaveCount(
+        1,
+        { timeout: TIMEOUTS.media }
+      )
+    }
+    await leaveRoom(probed)
+    await waitGhostFreeRoster([owner, member], 2)
+
+    const probedBase = await settledSnapshot(probed)
+    const ownerBase = await settledSnapshot(owner)
+    const memberBase = await settledSnapshot(member)
+    logPoint('d20', 'B-base', probedBase)
+
+    const joins: unknown[] = []
+    const d19: Array<{ join: number; probed: SettledSnapshot }> = []
+    let stalls = 0
+    const record = (): void =>
+      writeSeries('d20-joins', {
+        measure: D20_MEASURE,
+        joinsPlanned: D20_JOINS,
+        stalls,
+        probedBase,
+        ownerBase,
+        memberBase,
+        d19,
+        joins
+      })
+
+    for (let join = 1; join <= D20_JOINS; join++) {
+      const effectsBefore = {
+        A: await readEffectCounts(member),
+        B: await readEffectCounts(probed),
+        C: await readEffectCounts(owner)
+      }
+      const statsBefore = {
+        A: await readMeshStats(member),
+        B: await readMeshStats(probed),
+        C: await readMeshStats(owner)
+      }
+
+      await joinRoom(probed, code)
+      await expectRoster(probed, [OWNER, SECOND_TX, PROBED])
+      const joinedAt = Date.now()
+
+      const latencyMs: Record<string, number | null> = {}
+      let stalled = false
+      for (const { nick } of transmitters) {
+        const thumb = probed.page.getByTestId('stream-thumb').filter({ hasText: nick })
+        try {
+          await expect(thumb).toHaveCount(1, { timeout: TX_VISIBLE_AFTER_JOIN_MS })
+          latencyMs[nick] = Date.now() - joinedAt
+        } catch (error) {
+          stalled = true
+          stalls += 1
+          await dumpStall(`d20-stall-${join}`, [member, probed, owner])
+          if (!D20_MEASURE) {
+            record()
+            throw error
+          }
+          // Modo medicao: apareceu tarde ou nunca?
+          const late = await expect(thumb)
+            .toHaveCount(1, { timeout: TIMEOUTS.media })
+            .then(() => true)
+            .catch(() => false)
+          latencyMs[nick] = late ? Date.now() - joinedAt : null
+          console.log(`[net-probe] d20 parada na volta ${join}: ${nick} tarde=${late}`)
+        }
+      }
+
+      const effectsInRoom = await readEffectCounts(probed)
+      const probedSounds = effectDelta(effectsBefore.B, effectsInRoom, 'sound:transmitting')
+      const transmissionsSeen = {
+        A: await remoteTransmissionsByPeer(member),
+        C: await remoteTransmissionsByPeer(owner)
+      }
+
+      await leaveRoom(probed)
+
+      const effectsAfter = { A: await readEffectCounts(member), C: await readEffectCounts(owner) }
+      const statsAfter = {
+        A: await readMeshStats(member),
+        B: await readMeshStats(probed),
+        C: await readMeshStats(owner)
+      }
+      const repeated = {
+        A: {
+          sound: effectDelta(effectsBefore.A, effectsAfter.A, 'sound:transmitting'),
+          toast: effectDelta(
+            effectsBefore.A,
+            effectsAfter.A,
+            `toast:${OWNER} comecou a transmitir.`
+          )
+        },
+        C: {
+          sound: effectDelta(effectsBefore.C, effectsAfter.C, 'sound:transmitting'),
+          toast: effectDelta(
+            effectsBefore.C,
+            effectsAfter.C,
+            `toast:${SECOND_TX} comecou a transmitir.`
+          )
+        }
+      }
+      joins.push({
+        join,
+        stalled,
+        latencyMs,
+        probedSounds,
+        transmissionsSeen,
+        repeated,
+        meshStatsDelta: {
+          A: statsDelta(statsBefore.A, statsAfter.A),
+          B: statsDelta(statsBefore.B, statsAfter.B),
+          C: statsDelta(statsBefore.C, statsAfter.C)
+        }
+      })
+      record()
+
+      if (!D20_MEASURE) {
+        expect(probedSounds, `volta ${join}: sound:transmitting em B`).toBe(2)
+        for (const [label, counts] of Object.entries(transmissionsSeen)) {
+          const values = Object.values(counts)
+          expect(values, `volta ${join}: transmissoes remotas em ${label}`).toEqual([1])
+        }
+        for (const [label, deltas] of Object.entries(repeated)) {
+          expect(deltas, `volta ${join}: som/toast repetido em ${label}`).toEqual({
+            sound: 0,
+            toast: 0
+          })
+        }
+      }
+
+      if (join % 10 === 0) {
+        const after = await settledSnapshot(probed)
+        logPoint('d20', `B-apos-${join}`, after)
+        d19.push({ join, probed: after })
+        record()
+        if (!D20_MEASURE) expectSameAs(`d20 B apos ${join}`, after, probedBase)
+      }
+    }
+
+    await waitGhostFreeRoster([owner, member], 2)
+    const ownerEnd = await settledSnapshot(owner)
+    const memberEnd = await settledSnapshot(member)
+    writeSeries('d20-joins-end', { ownerEnd, memberEnd })
+    console.log(`[net-probe] d20 paradas=${stalls} em ${D20_JOINS} entradas`)
+    if (!D20_MEASURE) {
+      expectSameAs('d20 C no fim', ownerEnd, ownerBase)
+      expectSameAs('d20 A no fim', memberEnd, memberBase)
+    }
   })
 
   test('churn: membros entram, saem e caem na mesma sala sem acumular', async () => {
