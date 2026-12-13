@@ -2456,3 +2456,185 @@ describe('media-manager / D8 lado celular', () => {
     pc.teardown()
   })
 })
+
+// --- D7: codec por receptor (Feature 8.2) -----------------------------------
+
+describe('media-manager / D7 codec por receptor', () => {
+  beforeEach(() => {
+    codecStub.encodeCandidates = ['VP8']
+    codecStub.forceVp8 = false
+    codecStub.listeners.clear()
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  /** Harness de codec com `setTransmissionPointers` que reproduz o broadcast do reducer. */
+  function d7Harness(decodes: Record<string, VideoCodecId[]>, watchingCel: boolean) {
+    const harness = codecHarness(
+      withMobiles(codecState({ members: ['pc1', 'pc2', 'cel'], decodeCapabilities: decodes }), [
+        'cel'
+      ])
+    )
+    const local = (): { txId: string; videoCodec: VideoCodecId } | null =>
+      harness.manager.getLocalTransmission()
+    // Broadcast de ponteiros do reducer (`room-state.ts`, LOCAL_TX_POINTERS):
+    // TX_START com o codec da SALA para todo mundo, inclusive o celular.
+    ;(harness.manager as unknown as { session: Record<string, unknown> }).session[
+      'setTransmissionPointers'
+    ] = () => {
+      for (const peerId of ['pc1', 'pc2', 'cel']) {
+        harness.sent.push({
+          peerId,
+          message: { type: 'TX_START', payload: { videoCodec: local()?.videoCodec } }
+        })
+      }
+    }
+    const watch = (txId: string): void => {
+      if (!watchingCel) return
+      harness.setState({ ...harness.state(), watching: { cel: txId } })
+      harness.manager.onWatchingChanged('cel', txId)
+    }
+    return { harness, watch }
+  }
+
+  function lastTxStartTo(harness: CodecHarness, peerId: string): Record<string, unknown> | null {
+    const list = harness.sent.filter(
+      (sent) => sent.peerId === peerId && sent.message.type === 'TX_START'
+    )
+    return list[list.length - 1]?.message.payload ?? null
+  }
+
+  it('AC-A09: sala em AV1 para os PCs, copia do celular em VP8, codec congelado', async () => {
+    stubCapture()
+    vi.stubGlobal('window', {
+      zoi: {
+        capture: { selectSource: async () => {} },
+        pointerOverlay: { show: async () => ({ ok: true }), hide: async () => {} }
+      }
+    })
+    codecStub.encodeCandidates = ['AV1', 'VP8']
+    const { harness, watch } = d7Harness(
+      { pc1: ['AV1', 'VP8'], pc2: ['AV1', 'VP8'], cel: ['VP8'] },
+      true
+    )
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+
+    // Celular entrando/anunciando nao dispara reviewRoomCodec: ticks sem troca.
+    vi.advanceTimersByTime(CODEC_MEMBER_GRACE_MS + 1_000)
+    harness.manager.onOutboundVideoStats(outboundSample(['pc1', 'pc2'], null, local.txId))
+    harness.manager.onMemberJoined('cel')
+    expect(local.videoCodec).toBe('AV1')
+    expect(dialsTo(harness, 'pc1')).toHaveLength(1)
+    expect(dialsTo(harness, 'cel')).toHaveLength(0)
+
+    watch(local.txId)
+    for (const pc of ['pc1', 'pc2']) {
+      expect(dialsTo(harness, pc)[0]?.transform).toBeTypeOf('function')
+    }
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+    expect(dialsTo(harness, 'cel')[0]?.transform).toBeUndefined()
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('VP8')
+
+    // Ponteiros ligados: o broadcast leva AV1, o reenvio por destinatario VP8.
+    expect(await harness.manager.setPointersMode(true)).toBe(true)
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('VP8')
+    expect(lastTxStartTo(harness, 'pc1')?.['videoCodec']).toBe('AV1')
+
+    // Troca de codec dos PCs: so eles sao refeitos; a copia do celular fica.
+    harness.manager.debugDowngradeCodec()
+    expect(local.videoCodec).toBe('VP8')
+    expect(dialsTo(harness, 'pc1')).toHaveLength(2)
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+    expect(dialsTo(harness, 'cel')[0]?.call.closed).toBe(false)
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('VP8')
+
+    // Pull do celular: a resposta oferta o codec DELE (VP8, sem transform).
+    const pull = new FakeCall('cel', { txId: local.txId, pull: true }, new FakeSenderConnection())
+    harness.manager.onIncomingCall(pull as unknown as MediaConnection)
+    expect(pull.answered).toBe(true)
+    expect((pull.answerOptions as { sdpTransform?: unknown }).sdpTransform).toBeUndefined()
+    harness.manager.teardown()
+  })
+
+  it('codec congelado: AV1 do celular nao muda quando a sala desce para VP8', async () => {
+    stubCapture()
+    codecStub.encodeCandidates = ['AV1', 'VP8']
+    const { harness, watch } = d7Harness(
+      { pc1: ['AV1', 'VP8'], pc2: ['AV1', 'VP8'], cel: ['AV1', 'VP8'] },
+      true
+    )
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+    watch(local.txId)
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('AV1')
+
+    harness.manager.debugDowngradeCodec()
+
+    expect(local.videoCodec).toBe('VP8')
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('AV1')
+    expect(lastTxStartTo(harness, 'pc1')?.['videoCodec']).toBe('VP8')
+    harness.manager.teardown()
+  })
+
+  it('vetor REAL da sonda D22: [VP9, H264, VP8] -> VP9, H264 ou VP8, nunca AV1', async () => {
+    const cases: [VideoCodecId[], VideoCodecId][] = [
+      [['AV1', 'VP9', 'VP8'], 'VP9'],
+      [['AV1', 'H264', 'VP8'], 'H264'],
+      [['AV1', 'VP8'], 'VP8']
+    ]
+    for (const [candidates, expected] of cases) {
+      stubCapture()
+      codecStub.encodeCandidates = candidates
+      const { harness, watch } = d7Harness(
+        {
+          pc1: ['AV1', 'VP9', 'H264', 'VP8'],
+          pc2: ['AV1', 'VP9', 'H264', 'VP8'],
+          cel: ['VP9', 'H264', 'VP8']
+        },
+        true
+      )
+      const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+      watch(local.txId)
+      expect(local.videoCodec).toBe('AV1')
+      expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe(expected)
+      const transform = dialsTo(harness, 'cel')[0]?.transform
+      if (expected === 'VP8') expect(transform).toBeUndefined()
+      else expect(transform?.(CODEC_OFFER_SDP_WITH_H264) ?? '').toMatch(codecFirstPattern(expected))
+      harness.manager.teardown()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('forceVp8 no transmissor: celular tambem em VP8', async () => {
+    stubCapture()
+    codecStub.encodeCandidates = ['VP9', 'VP8']
+    codecStub.forceVp8 = true
+    const { harness, watch } = d7Harness({ cel: ['VP9', 'VP8'] }, true)
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+    watch(local.txId)
+    expect(lastTxStartTo(harness, 'cel')?.['videoCodec']).toBe('VP8')
+    expect(dialsTo(harness, 'cel')[0]?.transform).toBeUndefined()
+    harness.manager.teardown()
+  })
+})
+
+const CODEC_OFFER_SDP_WITH_H264 = [
+  'v=0',
+  'm=video 9 UDP/TLS/RTP/SAVPF 96 98 102 45',
+  'a=rtpmap:96 VP8/90000',
+  'a=rtpmap:98 VP9/90000',
+  'a=rtpmap:102 H264/90000',
+  'a=rtpmap:45 AV1/90000'
+].join('\r\n')
+
+function codecFirstPattern(codec: VideoCodecId): RegExp {
+  const payload = { VP9: '98', H264: '102', AV1: '45', VP8: '96' }[codec]
+  return new RegExp(`m=video 9 UDP/TLS/RTP/SAVPF ${payload} `)
+}

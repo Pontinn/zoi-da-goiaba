@@ -20,6 +20,7 @@ import {
 } from '@shared/codecs'
 import { PRESETS } from '@shared/presets'
 import type { PresetId } from '@shared/protocol'
+import { IS_MOBILE } from '../platform'
 
 /** `mimeType` de `getCapabilities` -> codec da escada. O resto (rtx, red, ulpfec) e ignorado. */
 const MIME_TO_CODEC: Record<string, VideoCodecId> = {
@@ -104,7 +105,7 @@ function mediaCapabilities(): MediaCapabilities | null {
  * sem depender de transmitir. Idempotente (promessa cacheada), nunca lanca,
  * nunca bloqueia o boot (chamada com `void`).
  */
-export function ensureDecodeProbe(): Promise<void> {
+export function ensureDecodeProbe(requirePowerEfficient: boolean = IS_MOBILE): Promise<void> {
   if (decodeProbe) return decodeProbe
   decodeProbe = (async () => {
     try {
@@ -125,7 +126,11 @@ export function ensureDecodeProbe(): Promise<void> {
           }
           // Decodificar bem NAO exige hardware: maquina forte decodifica bem por
           // software, e recusar isso derrubaria a sala inteira para VP8.
-          if (info.supported && info.smooth) approved.add(candidate.codec)
+          // No celular (D22 P6) software decodifica AV1 "bem" e gasta bateria: la a
+          // aprovacao tambem exige `powerEfficient`. O piso VP8 vem do `withFloor`.
+          if (info.supported && info.smooth && (!requirePowerEfficient || info.powerEfficient)) {
+            approved.add(candidate.codec)
+          }
         } catch (error) {
           raw[`decode:${candidate.contentType}`] = `falhou: ${String(error)}`
         }
