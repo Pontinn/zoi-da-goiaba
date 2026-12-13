@@ -262,6 +262,8 @@ export class MediaManager implements MediaHooks {
   private readonly mobileCut = new Set<string>()
   /** A18/RF-A47: amostras consecutivas SEM cpu (volta do celular cortado). */
   private nonCpuStreak = 0
+  /** Diagnostico (`__zoiDebugMedia.simulateCpuLimited`): toda amostra de saida vale 'cpu'. */
+  private debugCpuLimited = false
   private readonly pendingCalls: PendingCall[] = []
   private pendingTimer: ReturnType<typeof setInterval> | null = null
   private readonly streamsListeners = new Set<StreamsListener>()
@@ -545,6 +547,17 @@ export class MediaManager implements MediaHooks {
       return
     }
     this.applyCodecChange(next, 'diagnostico')
+  }
+
+  /**
+   * Diagnostico (E2E 13.4, AC-A19): com `on`, toda amostra de saida conta como
+   * `qualityLimitationReason === 'cpu'`, pelo MESMO caminho da escada do
+   * celular e do rebaixamento dos PCs. So o motivo e forcado: os ticks, o
+   * aquecimento e a contagem continuam os reais.
+   */
+  debugSimulateCpuLimited(on: boolean): void {
+    this.debugCpuLimited = on
+    console.info(`[codec] diagnostico: cpu limitada simulada ${on ? 'ligada' : 'desligada'}`)
   }
 
   /**
@@ -1488,7 +1501,7 @@ export class MediaManager implements MediaHooks {
     // (a troca zerou os contadores do watcher de cpu).
     if (this.reviewRoomCodec(now)) return
 
-    let cpuLimited = false
+    let cpuLimited = this.debugCpuLimited
     for (const entry of stats.values()) {
       if (entry.qualityLimitationReason === 'cpu') cpuLimited = true
     }
@@ -1619,6 +1632,7 @@ if (typeof window !== 'undefined') {
     sharpness: (on: boolean) => mediaManager.setSharpnessMode(on),
     downgrade: () => mediaManager.debugDowngradeCodec(),
     cursors: () => cursorHub.debugSnapshot(),
-    pointers: (on: boolean) => mediaManager.setPointersMode(on)
+    pointers: (on: boolean) => mediaManager.setPointersMode(on),
+    simulateCpuLimited: (on: boolean) => mediaManager.debugSimulateCpuLimited(on)
   }
 }

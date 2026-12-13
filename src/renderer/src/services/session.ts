@@ -356,6 +356,10 @@ export class Session {
     (stats: ReadonlyMap<string, InboundVideoStats>) => void
   >()
   private readonly rttByPeer = new Map<string, number>()
+  /** Diagnostico (`__zoiDebug.messageCount`): mensagens recebidas por tipo. */
+  private readonly receivedByType = new Map<string, number>()
+  /** Diagnostico: mensagens recebidas por `tipo|remetente`. */
+  private readonly receivedByTypeAndPeer = new Map<string, number>()
   /** txId -> cadencia do log de codec RECEBIDO (RF-11/RF-21). */
   private readonly inboundCodecLog = new Map<string, { samples: number; signature: string }>()
 
@@ -516,18 +520,12 @@ export class Session {
   }
 
   /**
-   * Diagnostico (E2E do celular, 13.4): aplica um `MEDIA_CUT sender_cpu` de
-   * `txId` como se viesse do transmissor dele, pelo MESMO caminho da mensagem
-   * recebida (validacao do reducer inclusa). Devolve se a transmissao existe.
+   * Diagnostico (E2E 13.4, AC-A07): mensagens do mesh recebidas por tipo,
+   * opcionalmente so as de `from`. Leitura pura.
    */
-  debugMediaCut(txId: string): boolean {
-    const transmission = this.state.transmissions[txId]
-    if (!transmission) return false
-    this.handleMeshMessage(transmission.peerId, {
-      type: 'MEDIA_CUT',
-      payload: { txId, reason: 'sender_cpu' }
-    })
-    return true
+  debugMessageCount(type: string, from?: string): number {
+    if (from !== undefined) return this.receivedByTypeAndPeer.get(`${type}|${from}`) ?? 0
+    return this.receivedByType.get(type) ?? 0
   }
 
   /** Diagnostico: disca pelo caminho do mesh para `peerId` (ver `__zoiDebug`). */
@@ -1397,6 +1395,9 @@ export class Session {
   }
 
   private handleMeshMessage(from: string, message: ProtocolMessage): void {
+    this.receivedByType.set(message.type, (this.receivedByType.get(message.type) ?? 0) + 1)
+    const byPeerKey = `${message.type}|${from}`
+    this.receivedByTypeAndPeer.set(byPeerKey, (this.receivedByTypeAndPeer.get(byPeerKey) ?? 0) + 1)
     // Heartbeat nao passa pelo reducer: e puro transporte.
     if (message.type === 'PING') {
       if (this.state.members.some((member) => member.peerId === from)) {
@@ -1758,6 +1759,8 @@ if (typeof window !== 'undefined') {
     // Sonda de portas (M3, S1): disca pelo MESMO caminho do mesh para um peerId
     // qualquer (inexistente no teste). So dentro de sala.
     dial: (peerId: string): boolean => session.debugDial(peerId),
+    // E2E 13.4 (AC-A07): contador de mensagens recebidas por tipo e remetente.
+    messageCount: (type: string, from?: string): number => session.debugMessageCount(type, from),
     // Sonda de portas (M1): sobe e derruba um member peer sem sala, so fora de
     // sala (dentro dela o `reset` derrubaria a sessao do usuario).
     memberPeerCycle: async (): Promise<boolean> => {

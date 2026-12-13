@@ -384,6 +384,15 @@ test.describe('celular assiste uma sala de PC', () => {
     await expect(
       overlay.locator(`[data-testid="cursor-marker"][data-peer-id="${phonePeerId}"]`)
     ).toHaveCount(0)
+    // Contador de mensagens recebidas (`__zoiDebug.messageCount`): o dono
+    // recebeu CURSOR_MOVE da Bruna (controle positivo) e ZERO do celular.
+    const cursorMovesFrom = (target: ZoiInstance, peerId: string): Promise<number> =>
+      target.page.evaluate(
+        `window.__zoiDebug.messageCount('CURSOR_MOVE', '${peerId}')`
+      ) as Promise<number>
+    expect(await cursorMovesFrom(owner, viewerPeerId)).toBeGreaterThan(0)
+    expect(await cursorMovesFrom(owner, phonePeerId)).toBe(0)
+    expect(await cursorMovesFrom(viewer, phonePeerId)).toBe(0)
 
     // AC-A10 (parte AUTO) e AC-A16: falha de midia -> aviso em retrato, sem player.
     await mobileHook(page, `forceMediaFailure('${txOwner}')`)
@@ -395,13 +404,19 @@ test.describe('celular assiste uma sala de PC', () => {
     await expect(page.getByTestId('stream-item')).toHaveCount(2)
     expect(await orientationOf(page)).toBe('portrait')
 
-    // AC-A19 (aviso) e AC-A16: corte por CPU -> aviso em retrato; "Tentar de
-    // novo" volta a assistir em paisagem com quadros.
+    // AC-A19 (aviso) e AC-A16: o PC do dono fica com a CPU "apertada"
+    // (`simulateCpuLimited`: so o motivo das amostras e forcado; ticks de 3 s,
+    // aquecimento e escada sao os reais: nivel 1, nivel 2, corte, ~63 s). O
+    // celular recebe o MEDIA_CUT de verdade e mostra o aviso em retrato.
     await phoneWatch(page, OWNER)
-    expect(await mobileHook(page, `forceMediaCut('${txOwner}')`)).toBe(true)
+    await owner.page.evaluate('window.__zoiDebugMedia.simulateCpuLimited(true)')
+    await expect(page.getByTestId('notice-sender-cpu')).toBeVisible({ timeout: 150_000 })
+    await owner.page.evaluate('window.__zoiDebugMedia.simulateCpuLimited(false)')
     await expectNoticeInPortrait(page, 'notice-sender-cpu')
     await expect(page.getByTestId('notice-sender-cpu')).toContainText(OWNER)
     await shot(page, 's13-03-aviso-corte')
+    // A volta exige MOBILE_RECALL_CLEAR_SAMPLES (3) amostras sem cpu: ~9 s.
+    await page.waitForTimeout(12_000)
     await page.getByRole('button', { name: 'Tentar de novo' }).tap()
     await expect(page.getByTestId('notice-sender-cpu')).toHaveCount(0)
     await expect(page.getByTestId('player')).toBeVisible()
