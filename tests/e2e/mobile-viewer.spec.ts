@@ -487,6 +487,26 @@ test.describe('celular assiste uma sala de PC', () => {
     await joinRoom(late, code)
     await expectRoster(late, [PHONE, LATE])
     await expect(phoneCards).toHaveCount(2, { timeout: TIMEOUTS.room })
+
+    // A Bruna (so kickada, nao banida) volta; o celular dono bane o Joao.
+    await viewer.page.getByRole('button', { name: 'Voltar para o inicio' }).click()
+    await joinRoom(viewer, code)
+    await expect(phoneCards).toHaveCount(3, { timeout: TIMEOUTS.room })
+    const banned = phoneCards.filter({ hasText: LATE })
+    await banned.getByRole('button', { name: `Acoes para ${LATE}` }).tap()
+    await banned.getByRole('menuitem', { name: 'Banir desta sala' }).tap()
+    await page.getByTestId('confirm-ban').tap()
+    await expect(late.page.getByText('Voce foi banido desta sala')).toBeVisible({
+      timeout: TIMEOUTS.room
+    })
+    await expect(phoneCards).toHaveCount(2, { timeout: TIMEOUTS.room })
+
+    // Transferencia da posse pela saida (como no PC): o celular sai e a coroa
+    // vai para a Bruna, que continua na sala.
+    await page.getByTestId('leave-room').tap()
+    await expect(page.getByTestId('home-join')).toBeVisible()
+    await expectRoster(viewer, [VIEWER])
+    await expect(participantCard(viewer, VIEWER).getByTitle('dono da sala')).toHaveCount(1)
     expect(phone.errors).toEqual([])
   })
 
