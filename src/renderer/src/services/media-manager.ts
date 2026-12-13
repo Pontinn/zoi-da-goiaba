@@ -547,6 +547,25 @@ export class MediaManager implements MediaHooks {
     this.applyCodecChange(next, 'diagnostico')
   }
 
+  /**
+   * Diagnostico (E2E do celular, 13.4): txIds com chamada de midia de ENTRADA
+   * aberta, atendida ou puxada. Leitura pura.
+   */
+  debugIncomingMedia(): { calls: string[]; pulls: string[] } {
+    return { calls: [...this.incomingCalls.keys()], pulls: [...this.pullCalls.keys()] }
+  }
+
+  /**
+   * Diagnostico (E2E do celular, 13.4): marca a falha de midia de `txId` como o
+   * prazo do watchdog faria, SEM a chamada reversa (o aviso precisa ficar na
+   * tela para ser verificado). Mesmo caminho de notificacao da falha real.
+   */
+  debugForceMediaFailure(txId: string): void {
+    if (this.mediaFailures.has(txId)) return
+    this.mediaFailures.add(txId)
+    this.notifyMediaFailures()
+  }
+
   // --- transmissao local ---------------------------------------------------
 
   /** RF-16/RF-17/RF-18: inicia a unica transmissao local permitida. */

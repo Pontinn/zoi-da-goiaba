@@ -27,6 +27,7 @@ import {
   type MobileLifecycle,
   type MobileRoute
 } from './mobile-lifecycle'
+import { installMobileDebug } from './mobile-debug'
 import { desiredOrientation, orientation } from './orientation'
 import { pausePlayerVideo, playerHandle, playPlayerVideo } from './player-handle'
 import { MobileHomeScreen } from './screens/MobileHomeScreen'
@@ -60,6 +61,7 @@ export const mobileLifecycle: MobileLifecycle = createMobileLifecycle({
   },
   showToast: (text) => useAppStore.getState().pushToast('warning', text)
 })
+installMobileDebug(mobileLifecycle)
 
 function BootScreen({ error }: { error: string | null }): JSX.Element {
   return (

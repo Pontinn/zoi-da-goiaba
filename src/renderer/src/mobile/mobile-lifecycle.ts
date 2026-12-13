@@ -101,6 +101,11 @@ export interface MobileLifecycle {
   subscribe(listener: (status: LifecycleStatus) => void): () => void
   /** Toasts do app ficam mudos em segundo plano e durante a reentrada. */
   toastsSuppressed(): boolean
+  /**
+   * Diagnostico (E2E 13.4): poe o estado em `rejoinFailed` como o fim das
+   * tentativas faria, sem derrubar a rede. So na sala e fora de uma reentrada.
+   */
+  debugFailRejoin(): boolean
 }
 
 function parseStored(raw: string | null): StoredRejoin | null {
@@ -313,6 +318,11 @@ export function createMobileLifecycle(deps: MobileLifecycleDeps): MobileLifecycl
       await forgetStored()
     },
     status: () => current,
+    debugFailRejoin: () => {
+      if (rejoining || deps.route() !== 'room') return false
+      setStatus('rejoinFailed')
+      return true
+    },
     subscribe: (listener) => {
       listeners.add(listener)
       return () => listeners.delete(listener)

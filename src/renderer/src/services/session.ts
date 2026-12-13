@@ -515,6 +515,21 @@ export class Session {
     this.peerManager.debugDropSignaling(target)
   }
 
+  /**
+   * Diagnostico (E2E do celular, 13.4): aplica um `MEDIA_CUT sender_cpu` de
+   * `txId` como se viesse do transmissor dele, pelo MESMO caminho da mensagem
+   * recebida (validacao do reducer inclusa). Devolve se a transmissao existe.
+   */
+  debugMediaCut(txId: string): boolean {
+    const transmission = this.state.transmissions[txId]
+    if (!transmission) return false
+    this.handleMeshMessage(transmission.peerId, {
+      type: 'MEDIA_CUT',
+      payload: { txId, reason: 'sender_cpu' }
+    })
+    return true
+  }
+
   /** Diagnostico: disca pelo caminho do mesh para `peerId` (ver `__zoiDebug`). */
   debugDial(peerId: string): boolean {
     if (this.state.phase !== 'active') return false

@@ -13,8 +13,10 @@ import {
   createRoom,
   expectRoster,
   launchInstance,
+  joinRoom,
   moderate,
   participantCard,
+  pointerOverlayPage,
   signalingIsReachable,
   startTransmission,
   stopTransmission,
@@ -112,6 +114,68 @@ function setVisibility(page: Page, state: 'hidden' | 'visible'): Promise<unknown
   )
 }
 
+interface RoomSummary {
+  selfPeerId: string
+  members: { peerId: string; nickname: string }[]
+  transmissions: { txId: string; peerId: string }[]
+}
+
+/** Resumo da sala pelo `__zoiDebug` (existe no PC e no celular). */
+function roomSummaryOf(page: Page): Promise<RoomSummary> {
+  return page.evaluate('window.__zoiDebug.roomSummary()') as Promise<RoomSummary>
+}
+
+/** txId da transmissao de `nickname`, visto por `page`. */
+async function txIdOf(page: Page, nickname: string): Promise<string> {
+  const summary = await roomSummaryOf(page)
+  const peerId = summary.members.find((member) => member.nickname === nickname)?.peerId
+  const txId = summary.transmissions.find((tx) => tx.peerId === peerId)?.txId
+  expect(txId, `transmissao de ${nickname} deveria estar no estado`).toBeTruthy()
+  return txId!
+}
+
+/** Chamadas de midia de ENTRADA abertas no celular (gancho da 13.4). */
+function incomingMediaOf(page: Page): Promise<{ calls: string[]; pulls: string[] }> {
+  return page.evaluate('window.__zoiMobileDebug.incomingMedia()') as Promise<{
+    calls: string[]
+    pulls: string[]
+  }>
+}
+
+function mobileHook(page: Page, expression: string): Promise<unknown> {
+  return page.evaluate(`window.__zoiMobileDebug.${expression}`)
+}
+
+/** Entra pelo codigo na tela do celular e espera a sala. */
+async function phoneJoin(page: Page, code: string): Promise<void> {
+  await page.getByTestId('home-join').tap()
+  await page.getByTestId('join-code-input').fill(code.toUpperCase())
+  await page.getByTestId('join-room-submit').tap()
+  await expect(page.getByTestId('room-code')).toHaveText(code, { timeout: TIMEOUTS.room })
+}
+
+/** Abre o player da transmissao de `nickname` e espera quadros, em paisagem. */
+async function phoneWatch(page: Page, nickname: string): Promise<void> {
+  const item = page.getByTestId('stream-item').filter({ hasText: nickname })
+  await expect(item).toHaveCount(1, { timeout: TIMEOUTS.media })
+  await item.tap()
+  await expect(page.getByTestId('player')).toBeVisible()
+  await expect.poll(() => orientationOf(page)).toBe('landscape')
+  await page.setViewportSize(LANDSCAPE)
+  await expect
+    .poll(() => videoProp(page, 'videoWidth'), { timeout: TIMEOUTS.media })
+    .toBeGreaterThan(0)
+}
+
+/** Aviso na tela: retrato pedido e player DESMONTADO (sem <video>). */
+async function expectNoticeInPortrait(page: Page, testId: string): Promise<void> {
+  await expect(page.getByTestId(testId)).toBeVisible({ timeout: TIMEOUTS.room })
+  await expect.poll(() => orientationOf(page)).toBe('portrait')
+  await page.setViewportSize(PORTRAIT)
+  await expect(page.getByTestId('player')).toHaveCount(0)
+  await expect(page.locator('video')).toHaveCount(0)
+}
+
 async function shot(page: Page, name: string): Promise<void> {
   mkdirSync(SHOTS, { recursive: true })
   await page.screenshot({ path: join(SHOTS, `${name}.png`) })
@@ -120,6 +184,7 @@ async function shot(page: Page, name: string): Promise<void> {
 test.describe('celular assiste uma sala de PC', () => {
   let owner: ZoiInstance | null = null
   let phone: PhoneClient | null = null
+  const others: ZoiInstance[] = []
 
   test.beforeAll(async () => {
     test.skip(!existsSync(join(MOBILE_OUT, 'index.html')), 'out/mobile ausente: rode npm run build:mobile')
@@ -132,6 +197,7 @@ test.describe('celular assiste uma sala de PC', () => {
   test.afterEach(async () => {
     if (phone) await phone.browser.close()
     phone = null
+    for (const instance of others.splice(0).reverse()) await closeInstance(instance)
     await closeInstance(owner)
     owner = null
   })
@@ -250,5 +316,216 @@ test.describe('celular assiste uma sala de PC', () => {
 
     // O celular nunca transmitiu ponteiro nem quebrou o console.
     expect(phone.errors).toEqual([])
+  })
+
+  test('duas transmissoes, so a assistida chega; ponteiro de PC visto; avisos em retrato', async () => {
+    const VIEWER = 'Bruna'
+    const code = uniqueRoomCode('mob2')
+    owner = await launchInstance('A', OWNER)
+    await createRoom(owner, code)
+    const viewer = await launchInstance('B', VIEWER)
+    others.push(viewer)
+    await joinRoom(viewer, code)
+    phone = await launchPhone(PHONE)
+    const { page } = phone
+    await phoneJoin(page, code)
+    await expectRoster(owner, [OWNER, VIEWER, PHONE])
+
+    // AC-A05: duas transmissoes ao vivo; o celular lista as duas por nome.
+    await startTransmission(owner, { presetId: 'p720_30', withAudio: false, pointers: true })
+    await pointerOverlayPage(owner)
+    await startTransmission(viewer, { presetId: 'p720_30', withAudio: false })
+    await expect(page.getByTestId('stream-item')).toHaveCount(2, { timeout: TIMEOUTS.media })
+    await expect(page.locator('video')).toHaveCount(0)
+    // Fora do player, nenhuma midia chega (RF-A09/RF-A10).
+    expect(await incomingMediaOf(page)).toEqual({ calls: [], pulls: [] })
+
+    const txOwner = await txIdOf(page, OWNER)
+    await phoneWatch(page, OWNER)
+    // So a assistida chega: 1 chamada de entrada, a do dono, e continua assim.
+    await expect.poll(() => incomingMediaOf(page)).toEqual({ calls: [txOwner], pulls: [] })
+    await page.waitForTimeout(4_000)
+    expect(await incomingMediaOf(page)).toEqual({ calls: [txOwner], pulls: [] })
+
+    // AC-A07: a Bruna (PC) assiste o dono e aponta; o celular ve o marcador dela.
+    const ownerThumb = viewer.page.getByTestId('stream-thumb').filter({ hasText: OWNER })
+    await expect(ownerThumb).toBeVisible({ timeout: TIMEOUTS.media })
+    await ownerThumb.click()
+    await expect(viewer.page.getByTestId('player-controls')).toBeVisible({ timeout: TIMEOUTS.media })
+    await expect(participantCard(owner, VIEWER)).toContainText(OWNER, { timeout: TIMEOUTS.room })
+    const viewerPeerId = (await roomSummaryOf(viewer.page)).selfPeerId
+    const phonePeerId = (await roomSummaryOf(page)).selfPeerId
+    const box = await viewer.page.locator('.z-player__video').boundingBox()
+    expect(box, 'a caixa do video da Bruna deveria existir').not.toBeNull()
+    const x = Math.round(box!.x + box!.width / 2)
+    const y = Math.round(box!.y + box!.height / 2)
+    const viewerMarkerOnPhone = page.locator(
+      `[data-testid="cursor-marker"][data-peer-id="${viewerPeerId}"]`
+    )
+    await expect(async () => {
+      await viewer.page.mouse.move(x - 20, y - 20)
+      await viewer.page.mouse.move(x, y)
+      await expect(viewerMarkerOnPhone).toHaveCount(1, { timeout: 2_000 })
+    }).toPass({ timeout: TIMEOUTS.media })
+    await expect(viewerMarkerOnPhone).toContainText(VIEWER)
+    await shot(page, 's13-01-ponteiro-no-celular')
+
+    // O celular NAO envia ponteiro: toques e arrastos no video nao viram
+    // marcador nem na Bruna nem no overlay do dono.
+    for (let round = 0; round < 6; round++) {
+      await page.touchscreen.tap(LANDSCAPE.width / 2 + round * 10, LANDSCAPE.height / 2)
+      await page.waitForTimeout(300)
+    }
+    await page.waitForTimeout(2_000)
+    await expect(
+      viewer.page.locator(`[data-testid="cursor-marker"][data-peer-id="${phonePeerId}"]`)
+    ).toHaveCount(0)
+    const overlay = await pointerOverlayPage(owner)
+    await expect(
+      overlay.locator(`[data-testid="cursor-marker"][data-peer-id="${phonePeerId}"]`)
+    ).toHaveCount(0)
+
+    // AC-A10 (parte AUTO) e AC-A16: falha de midia -> aviso em retrato, sem player.
+    await mobileHook(page, `forceMediaFailure('${txOwner}')`)
+    await expectNoticeInPortrait(page, 'notice-media-failure')
+    await expect(page.getByText('A conexao direta falhou.', { exact: false })).toBeVisible()
+    await shot(page, 's13-02-aviso-falha')
+    await page.getByRole('button', { name: 'Voltar' }).tap()
+    await expect(page.getByTestId('notice-media-failure')).toHaveCount(0)
+    await expect(page.getByTestId('stream-item')).toHaveCount(2)
+    expect(await orientationOf(page)).toBe('portrait')
+
+    // AC-A19 (aviso) e AC-A16: corte por CPU -> aviso em retrato; "Tentar de
+    // novo" volta a assistir em paisagem com quadros.
+    await phoneWatch(page, OWNER)
+    expect(await mobileHook(page, `forceMediaCut('${txOwner}')`)).toBe(true)
+    await expectNoticeInPortrait(page, 'notice-sender-cpu')
+    await expect(page.getByTestId('notice-sender-cpu')).toContainText(OWNER)
+    await shot(page, 's13-03-aviso-corte')
+    await page.getByRole('button', { name: 'Tentar de novo' }).tap()
+    await expect(page.getByTestId('notice-sender-cpu')).toHaveCount(0)
+    await expect(page.getByTestId('player')).toBeVisible()
+    await expect.poll(() => orientationOf(page)).toBe('landscape')
+    await page.setViewportSize(LANDSCAPE)
+    await expect
+      .poll(() => videoProp(page, 'videoWidth'), { timeout: TIMEOUTS.media })
+      .toBeGreaterThan(0)
+
+    // `rejoinFailed` -> aviso em retrato; "Tentar de novo" reentra na sala.
+    expect(await mobileHook(page, 'forceRejoinFailed()')).toBe(true)
+    await expectNoticeInPortrait(page, 'notice-rejoin-failed')
+    await shot(page, 's13-04-aviso-reentrada')
+    await page.getByRole('button', { name: 'Tentar de novo' }).tap()
+    await expect(page.getByTestId('notice-rejoin-failed')).toHaveCount(0, { timeout: TIMEOUTS.room })
+    await expect(page.getByTestId('room-code')).toHaveText(code, { timeout: TIMEOUTS.room })
+    // Roster sem duplicata do celular (o `expectRoster` filtra por texto, e os
+    // cards de quem assiste tambem mostram o nome do dono).
+    const ownerCards = owner.page.getByTestId('participant')
+    await expect(ownerCards).toHaveCount(3, { timeout: TIMEOUTS.room })
+    await page.waitForTimeout(3_000)
+    await expect(ownerCards).toHaveCount(3)
+
+    await stopTransmission(viewer)
+    await stopTransmission(owner)
+    expect(phone.errors).toEqual([])
+  })
+
+  test('celular vira dono por eleicao e modera', async () => {
+    const VIEWER = 'Bruna'
+    const LATE = 'Joao'
+    const code = uniqueRoomCode('mob3')
+    owner = await launchInstance('A', OWNER)
+    await createRoom(owner, code)
+    phone = await launchPhone(PHONE)
+    const { page } = phone
+    await phoneJoin(page, code)
+    await expectRoster(owner, [OWNER, PHONE])
+    const viewer = await launchInstance('B', VIEWER)
+    others.push(viewer)
+    await joinRoom(viewer, code)
+    await expectRoster(viewer, [OWNER, PHONE, VIEWER])
+
+    // AC-A14: o dono sai; o celular (mais antigo) herda a coroa.
+    await owner.page.getByTestId('leave-room').click()
+    await expect(owner.page.getByTestId('greeting')).toBeVisible()
+    await expectRoster(viewer, [PHONE, VIEWER])
+    await expect(participantCard(viewer, PHONE).getByTitle('dono da sala')).toHaveCount(1)
+    await page.getByTestId('participants-toggle').tap()
+    const phoneCards = page.getByTestId('participant')
+    await expect(phoneCards).toHaveCount(2, { timeout: TIMEOUTS.room })
+    await expect(phoneCards.filter({ hasText: PHONE }).getByTitle('dono da sala')).toHaveCount(1)
+    expect(await orientationOf(page)).toBe('portrait')
+
+    // O celular dono desconecta a Bruna pelo menu de moderacao.
+    const target = phoneCards.filter({ hasText: VIEWER })
+    await target.getByRole('button', { name: `Acoes para ${VIEWER}` }).tap()
+    await target.getByRole('menuitem', { name: 'Desconectar da sala' }).tap()
+    await expect(viewer.page.getByText('Voce foi desconectado')).toBeVisible({
+      timeout: TIMEOUTS.room
+    })
+    await expect(phoneCards).toHaveCount(1, { timeout: TIMEOUTS.room })
+    await shot(page, 's13-05-celular-dono')
+
+    // A porta e do celular: alguem novo entra pelo MESMO codigo.
+    const late = await launchInstance('C', LATE)
+    others.push(late)
+    await joinRoom(late, code)
+    await expectRoster(late, [PHONE, LATE])
+    await expect(phoneCards).toHaveCount(2, { timeout: TIMEOUTS.room })
+    expect(phone.errors).toEqual([])
+  })
+
+  test('sala cheia e banido no celular', async () => {
+    const VIEWER = 'Bruna'
+    const code = uniqueRoomCode('mob4')
+    owner = await launchInstance('A', OWNER)
+    // Sala com limite 2 (o minimo), criada pela UI.
+    await owner.page.getByTestId('home-create').click()
+    await owner.page.getByRole('tab', { name: 'Personalizado' }).click()
+    await owner.page.getByTestId('room-code-input').fill(code)
+    const decrease = owner.page.getByRole('button', { name: 'Diminuir limite' })
+    while (await decrease.isEnabled()) await decrease.click()
+    await owner.page.getByTestId('create-room-submit').click()
+    await expect(owner.page.getByTestId('room-code')).toHaveText(code, { timeout: TIMEOUTS.room })
+    const viewer = await launchInstance('B', VIEWER)
+    others.push(viewer)
+    await joinRoom(viewer, code)
+    await expectRoster(owner, [OWNER, VIEWER])
+
+    // AC-A03: sala cheia -> mensagem tipada, fica na tela de entrar, retrato.
+    phone = await launchPhone(PHONE)
+    const { page } = phone
+    await page.getByTestId('home-join').tap()
+    await page.getByTestId('join-code-input').fill(code)
+    await page.getByTestId('join-room-submit').tap()
+    await expect(page.getByText('Sala cheia.')).toBeVisible({ timeout: TIMEOUTS.room })
+    await expect(page.getByTestId('room-code')).toHaveCount(0)
+    expect(await orientationOf(page)).toBe('portrait')
+    await shot(page, 's13-06-sala-cheia')
+
+    // Abre vaga; o celular entra e o dono o bane (AC-A14, celular banido).
+    await closeInstance(others.pop() ?? null)
+    await expectRoster(owner, [OWNER])
+    await page.getByTestId('join-room-submit').tap()
+    await expect(page.getByTestId('room-code')).toHaveText(code, { timeout: TIMEOUTS.room })
+    await expectRoster(owner, [OWNER, PHONE])
+    await moderate(owner, PHONE, 'ban')
+    await expect(page.getByText('Voce foi banido desta sala')).toBeVisible({
+      timeout: TIMEOUTS.room
+    })
+    expect(await orientationOf(page)).toBe('portrait')
+    await shot(page, 's13-07-banido')
+    await expectRoster(owner, [OWNER])
+
+    // AC-A03: banido tentando de novo pelo codigo -> mensagem de banido.
+    await page.getByRole('button', { name: 'Voltar para o inicio' }).tap()
+    await page.getByTestId('home-join').tap()
+    await page.getByTestId('join-code-input').fill(code)
+    await page.getByTestId('join-room-submit').tap()
+    await expect(page.getByText('Voce esta banido desta sala.')).toBeVisible({
+      timeout: TIMEOUTS.room
+    })
+    await expect(page.getByTestId('room-code')).toHaveCount(0)
+    expect(await orientationOf(page)).toBe('portrait')
   })
 })
