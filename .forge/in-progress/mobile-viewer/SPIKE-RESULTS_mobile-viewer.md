@@ -291,3 +291,35 @@ Premissa verificada ANTES de aplicar (a regra so e segura se um vazamento aparec
 | 3 | 40/40 | 0 | 427 ms | 2 em todas | 0 | 99 / 184 / 171 / 0 | 37 | 1(1)/0/0/0; todas 1(1)/0/0/0 | 13(1)/0/3/1 -> 12(0)/0/3/1 | 13(1)/0/3/2 -> 12(0)/0/3/2 | 0 / 0 (so o curinga sumiu) |
 
 - 3 de 3 verdes (3,1 / 3,2 / 3,2 min). Nas 3 series a base de B ja tinha o curinga (o caso "curinga aparece depois da base" da serie 3 da sessao 5 nao se repetiu; ele esta coberto pelo unit da M6). Nada aqui e declarado causa do sintoma de campo alem do medido.
+
+### Portao D19 - tabela final (Feature 5.1 passos 1 e 3, sessao 10, HEAD 4210844)
+
+`npm run test:e2e:leak -- --retries=0` completo, 2026-12-13 19:23-19:45, 21,6 min de Playwright: 11 passed, 1 failed (churn), 1 skipped (M5, so com `ZOI_E2E_M5=1`). Churn re-rodado 1 vez isolado (`-g churn --retries=0`, 19:46-19:52): FALHOU de novo, pelo mesmo motivo. Valores acomodados udp(curinga)/tcpOther/rtcAlive/wsAlive; regra M6 (curinga teto 1, ligados a endereco por conjunto estrito, tcpOther/rtcAlive/wsAlive estritos).
+
+| Cenario | Criterio | Base | Fim | Veredito |
+|---|---|---|---|---|
+| Sonda Home | leitura coerente | 0(0)/0/0/0, 5 PIDs, tcpLocal 4 | - | verde (6,5 s) |
+| Ciclo (10x entrar, Tx A, Tx C, sair) | cada ciclo = base (M6); 0 parada por TX_START perdido | 0(0)/0/0/0 | ciclos 1-10 todos 1(1)/0/0/0 (so o curinga, teto 1) | verde (1,5 min, 0 parada) |
+| D20 / AC-B14 (40 entradas) | 40/40 em ate 15 s; B = base a cada 10; A/C = base no fim (M6) | B 0(0)/0/0/0; C 13(1)/0/3/2; A 13(1)/0/3/1 | B 10/20/30/40 todos 1(1)/0/0/0; C 12(0)/0/3/2; A 12(0)/0/3/1 (so o curinga sumiu) | verde (3,1 min, 0 parada) |
+| Churn (10 rodadas) | rodadas 2-10 = rodada 1 (M6) em B e A; B de volta a Home = Home | B Home 0(0)/0/0/0; rodada 1 B 8(0)/0/2/1, A 20(0)/0/4/2 | ver abaixo; B de volta a Home 0(0)/0/0/0 | VERMELHO (2 de 2 execucoes) |
+| Entrada que falha | apos 5x inexistente e 5x inalcancavel = base | 0(0)/0/0/0 | 1(1)/0/0/0 e 1(1)/0/0/0 (curinga no teto) | verde (2,7 min) |
+| Fechar a janela | 0 processos e 0 sockets | 5 PIDs | 0 vivos, udp 0, tcp 0 | verde (22,7 s) |
+| M1 (member peer sem sala, 10x) | informativo (tcpSignaling fora, M1) + regra M6 | 0(0)/0/0/0 | 1-10 todos 1(1)/0/0/0 | verde (45 s) |
+| M2 (oferta sem resposta 60 s) | informativo; fechado volta a zero | 0(0)/0/0/0 | t5 e t60 udp 4/rtc 1 (ice new); fechado udp 0/rtc 0 | verde (1,2 min) |
+| S1 (10 discagens x 3) | nao acumula | 5(1)/0/1/1 | 5(1) -> 4(0) -> 4(0), rtc 1, ws 1 | verde, nao acumula 0/3 |
+| S2 (kick em corrida x 3) | nao acumula | A 1(1)/0/0/2 | 1(1), 1(1), 0(0); ws 2 | verde, nao acumula 0/3 |
+| S3 (10 entradas x 3) | nao acumula | A 0(0)/0/0/2 | 0(0)/0/0/2 nas 3 | verde, nao acumula 0/3 |
+| S4 (2 conexoes ao mesmo par x 3) | nao acumula | B 0(0)/0/0/0 | 1(1), 1(1), 1(1) (curinga no teto) | verde, nao acumula 0/3 |
+
+Churn em detalhe (endpoints ligados a endereco comparados com a rodada 1; serie `test-results/net-probe/churn.json`, copias das duas execucoes no scratchpad do agente: `churn-full-run.json`, `churn-iso-run.json`, nao persistentes):
+
+| Execucao | Medido | Rodada 1 | Rodadas 2-10 (contagens) | Ligados novos / sumidos vs rodada 1 | Falhas da assercao |
+|---|---|---|---|---|---|
+| Suite completa | B | 8(0)/0/2/1 | 8(0)/0/2/1, exceto rodada 5: 12(0)/0/3/1 (volta a 8/0/2/1 na 6) | 4 / 4 por rodada (rodada 5: 8 / 4) | `udp ligado a endereco novo` e `sumido` nas rodadas 2-10; `rtcAlive` na rodada 5 |
+| Suite completa | A | 20(0)/0/4/2 | 20(0)/0/4/2, exceto rodada 5: 16(0)/0/4/2 | 16 / 16 por rodada (rodada 5: 12 / 16) | `udp ligado a endereco novo` e `sumido` nas rodadas 2-10 |
+| Isolado | B | 8(0)/0/2/1 | 8(0)/0/2/1 em todas | 4 / 4 em todas | `novo` e `sumido` nas rodadas 2-10 |
+| Isolado | A | 20(0)/0/4/2 | 20(0)/0/4/2 em todas | 16 / 16 em todas | `novo` e `sumido` nas rodadas 2-10 |
+
+- Fatos: (1) nas duas execucoes as CONTAGENS de B e A ficaram constantes da rodada 1 a 10 (exceto a rodada 5 da suite, que voltou na 6) e B voltou a Home com 0(0)/0/0/0: nao ha crescimento. (2) A assercao falha porque, a cada rodada, os endpoints ligados a endereco de algumas RTCPeerConnection sao TROCADOS (mesmo numero, portas novas): em B 4 (um PC), em A 16 (quatro PCs). O roteiro do churn mata e reabre C com outra instalacao e para/reinicia a transmissao de A em toda rodada, entao esses PCs sao refeitos por roteiro; a regra M6 compara o conjunto estrito com a rodada 1 e acusa a troca como "novo + sumido". Na M6 o conjunto estrito foi validado no S1 (vazamento real), nao no churn.
+- Rodada 5 da suite completa: B com 1 PC a mais (rtcAlive 3, +4 ligados) e A com 4 UDP a menos (mesmo rtcAlive 4); na rodada 6 os dois voltaram a 8/0/2/1 e 20/0/4/2. Nao se repetiu no isolado. Nao investigado (fora do escopo da medicao).
+- Veredito: o churn NAO cumpre o criterio escrito (M6) em 2 de 2 execucoes, entao o portao D19 NAO fecha. Nao mudei criterio nem assercao. Decisao do orquestrador: como o criterio de churn deve tratar PCs refeitos por roteiro (ex.: comparar por contagem de ligados por PC, ou conjunto so dos PCs com pares que nao mudam). Nada aqui e declarado causa do sintoma de campo alem do medido.
