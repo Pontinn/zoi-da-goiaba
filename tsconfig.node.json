@@ -34,6 +34,9 @@
     "src/shared/**/*.ts",
     "tests/e2e/**/*.ts",
     "tests/unit/close-handshake.test.ts",
-    "tests/unit/net-probe-udp-rule.test.ts"
+    "tests/unit/net-probe-udp-rule.test.ts",
+    "tests/unit/build-artifacts.test.ts",
+    "tests/unit/secrets-scan.test.ts",
+    "tests/unit/webview-gate.test.ts"
   ]
 }
