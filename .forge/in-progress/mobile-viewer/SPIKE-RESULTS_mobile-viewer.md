@@ -159,3 +159,30 @@ Execucao de 2026-12-13 16:31-16:42 (sem nenhum conserto no app), valores acomoda
 - C1, C1b, C1c, C2, C3, C4: a linha de base deles e a do churn (sessao 1: ~+1 rtcAlive e +4 udp por rodada em A e B) e a da entrada falha (wsAlive 1 na Home). O efeito de cada conserto e medido re-rodando o churn depois de cada um (registro na secao "Depois dos consertos").
 
 Nenhum item foi declarado causa do sintoma de campo.
+
+### Depois dos consertos (sessao 2, 2026-12-13) - qual conserto moveu o churn
+
+Churn re-rodado com `ZOI_E2E_LEAK_CYCLES=3` (3 rodadas, mesmo roteiro da linha de base) depois de CADA conserto, sem retry. Valores acomodados ao fim de cada rodada (udp / rtcAlive / wsAlive):
+
+| Depois de | B rodada 1 | B rodada 2 | B rodada 3 | A rodada 1 | A rodada 2 | A rodada 3 | Acumula? |
+|---|---|---|---|---|---|---|---|
+| linha de base (sessao 1) | 12/3/1 | 16/4/1 | 20/5/1 | 24/5/2 | 28/6/2 | 32/7/2 | sim (+4 udp, +1 PC por rodada) |
+| 2.1 C1 prazo de atendimento (e0d94b3), 2 execucoes | 12/3/1 | 16/4/1 | 20/5/1 | 24/5/2 | 28/6/2 | 32/7/2 | sim, igual a base nas 2 |
+| 2.2 C1/C1b membro que saiu (68391b5) | 12/3/1 | 16/4/1 | 20/5/1 | 24/5/2 | 28/6/2 | 32/7/2 | sim, igual |
+| 2.3 C1c pull recusado (398b339) | nao medido isolado (medido junto com o 3.1 abaixo) | | | | | | |
+| 2.3 + 3.1 destroyPeerSafely (646f493) | 12/3/1 | 16/4/1 | 20/5/1 | 24/5/2 | 28/6/2 | 32/7/2 | sim, igual |
+| 3.2 C2 fechamento local do mesh (c82fc70) | 8/2/1 | 8/2/1 | 8/2/1 | 20/4/2 | 20/4/2 | 20/4/2 | NAO (churn verde, B de volta a Home 0/0/0) |
+
+- Fato medido: o acumulo do churn (cerca de +1 PC e +4 UDP por rodada em A e em B) sumiu com o 3.2 (C2) e com nenhum dos anteriores. Coerente com o roteiro: o membro C e MORTO sem sair a cada rodada, e o link do mesh com ele so recebia `close({ flush: true })`, que no PeerJS nao fecha localmente. Os consertos C1/C1b/C1c e o contorno do PeerJS nao mudaram o numero NESTE roteiro (nao significa que nao valham em outros: o S1 e os casos de midia nao sao exercitados pelo churn).
+- O 3.2 tambem baixou o patamar da rodada 1 (B 12/3 -> 8/2; A 24/5 -> 20/4): o link para o C morto na rodada 1 ja nao fica.
+
+### Entrada que falha depois do 3.4 (C4, 0a3176b)
+
+| Ponto | udp | udpMdns | tcpSignaling | rtcAlive | wsAlive |
+|---|---|---|---|---|---|
+| base Home | 0 | 1 | 0 | 0 | 0 |
+| apos 5x codigo inexistente | 1 | 1 | 1 | 0 | 0 |
+| apos 5x sala inalcancavel | 1 | 1 | 1 | 0 | 0 |
+
+- wsAlive voltou ao base (antes do conserto: 1, o member peer ocioso). C4 confirmado no runtime.
+- udp ficou 1 acima da base e CONSTANTE (o mesmo 1 depois de 5 e de 10 falhas). Antes do conserto esse cenario lia udp 0 (com o member peer vivo). E o mesmo padrao da M1 (udp 1-2 persistente depois de subir e destruir member peers, sem nenhum PC) e do endpoint persistente da M4. A spec deste cenario mede a base na Home SEM warmUp; pela decisao da M4 a base deveria vir depois do primeiro uso. NAO aplicado aqui (seria mudar o criterio do cenario por conta propria): decisao do orquestrador. Por isso o "volta ao base" do Done when da 3.4 esta PARCIAL (wsAlive sim, udp +1 constante).
