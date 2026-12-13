@@ -5,6 +5,8 @@ import type { DataConnection, MediaConnection } from 'peerjs'
 import type { VideoCodecId } from '@shared/codecs'
 import {
   ADMISSION_IDLE_TIMEOUT_MS,
+  CLIENT_KIND_DESKTOP,
+  CLIENT_KIND_MOBILE,
   CODEC_LOG_EVERY_N_SAMPLES,
   DOOR_DIALBACK_AFTER_MS,
   JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS,
@@ -22,7 +24,9 @@ import {
   validateEnvelope,
   type JoinAcceptPayload,
   type JoinRejectReason,
+  type JoinRequestPayload,
   type PresetId,
+  type RejoinProof,
   type ProtocolMessage,
   type RoomMeta,
   type SourceKind,
@@ -52,6 +56,7 @@ import {
   type CallMetadata,
   type DoorHealth
 } from './peer-manager'
+import { IS_MOBILE } from '../platform'
 import { ReconnectionManager } from './reconnection'
 import {
   StatsMonitor,
@@ -224,6 +229,15 @@ export class Session {
   private state: RoomState = createInitialState()
   private nickname = ''
   private installId = ''
+  /** 'desktop' | 'mobile' anunciado no JOIN_REQUEST e no proprio roster. */
+  private clientKind: string = CLIENT_KIND_DESKTOP
+  /**
+   * Celular: hash da chave de reentrada DESTA sessao e provas das sessoes
+   * anteriores (mais recente primeiro). Preenchidos pela reentrada (Feature
+   * 9.1); vazios no PC.
+   */
+  private rejoinKeyHash: string | null = null
+  private rejoinCandidates: RejoinProof[] = []
   private mediaHooks: MediaHooks = noopMediaHooks
   private cursorHooks: CursorHooks = noopCursorHooks
 
@@ -444,9 +458,14 @@ export class Session {
     this.cursorHooks = hooks
   }
 
-  setIdentity(nickname: string, installId: string): void {
+  setIdentity(
+    nickname: string,
+    installId: string,
+    clientKind: string = IS_MOBILE ? CLIENT_KIND_MOBILE : CLIENT_KIND_DESKTOP
+  ): void {
     this.nickname = nickname
     this.installId = installId
+    this.clientKind = clientKind
   }
 
   /** Sobe o member peer (id aleatorio) e devolve o peerId aberto. */
@@ -480,6 +499,7 @@ export class Session {
         selfPeerId,
         selfInstallId: this.installId,
         nickname: this.nickname,
+        clientKind: this.clientKind,
         now: Date.now()
       })
       this.startBackgroundTimers()
@@ -724,11 +744,7 @@ export class Session {
           connection.send(
             createEnvelope(
               'JOIN_REQUEST',
-              {
-                nickname: this.nickname,
-                memberPeerId: this.peerManager.memberPeerId,
-                installId: this.installId
-              },
+              this.buildJoinRequest(),
               this.peerManager.memberPeerId,
               Date.now()
             )
@@ -793,6 +809,22 @@ export class Session {
 
       wire(this.peerManager.connectToDoor(code), `join-out:${doorId}`)
     })
+  }
+
+  /**
+   * JOIN_REQUEST com os campos aditivos (P1). Campo vazio nao vai no fio: o
+   * PC manda so `clientKind`; reentrada so existe no celular.
+   */
+  private buildJoinRequest(): JoinRequestPayload {
+    const request: JoinRequestPayload = {
+      nickname: this.nickname,
+      memberPeerId: this.peerManager.memberPeerId,
+      installId: this.installId,
+      clientKind: this.clientKind
+    }
+    if (this.rejoinKeyHash !== null) request.rejoinKeyHash = this.rejoinKeyHash
+    if (this.rejoinCandidates.length > 0) request.rejoin = this.rejoinCandidates.slice(0, 2)
+    return request
   }
 
   /** Lado do DONO: canal efemero de admissao, so aceita JOIN_REQUEST (5c). */

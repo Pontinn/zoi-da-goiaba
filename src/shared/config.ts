@@ -284,3 +284,11 @@ export const AUDIO_MAX_SKIP_MS = 200
  * compara os dois.
  */
 export const MIN_WEBVIEW_MAJOR = 120
+
+/**
+ * Tipo de cliente anunciado no protocolo (`clientKind`, aditivo e opcional).
+ * Tipo ABERTO no fio: valor desconhecido vale como desktop para as regras de
+ * midia; ausente = cliente antigo.
+ */
+export const CLIENT_KIND_DESKTOP = 'desktop'
+export const CLIENT_KIND_MOBILE = 'mobile'

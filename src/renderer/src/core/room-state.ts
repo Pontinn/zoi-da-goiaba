@@ -7,7 +7,7 @@ import {
   normalizeDecodeAnnouncement,
   type VideoCodecId
 } from '@shared/codecs'
-import { HELLO_QUARANTINE_MS } from '@shared/config'
+import { CLIENT_KIND_MOBILE, HELLO_QUARANTINE_MS } from '@shared/config'
 import type { SoundId } from '@shared/sounds'
 import {
   type BanEntry,
@@ -164,6 +164,8 @@ export interface RoomCreatedEvent {
   selfPeerId: string
   selfInstallId: string
   nickname: string
+  /** Tipo de cliente do proprio dono, gravado na entrada dele no roster. */
+  clientKind?: string
   now: number
 }
 
@@ -291,6 +293,14 @@ export function isOwner(state: RoomState): boolean {
 
 export function findMember(state: RoomState, peerId: string): RosterMember | undefined {
   return state.members.find((member) => member.peerId === peerId)
+}
+
+/**
+ * Membro que se declarou celular. `clientKind` ausente ou desconhecido (ex.:
+ * 'tablet') vale como desktop para as regras de midia.
+ */
+export function isMobileMember(member?: RosterMember): boolean {
+  return member?.clientKind === CLIENT_KIND_MOBILE
 }
 
 export function nicknameOf(state: RoomState, peerId: string): string {
@@ -452,6 +462,7 @@ function applyRoomCreated(state: RoomState, event: RoomCreatedEvent): ReducerRes
     joinedAt: event.now,
     isOwner: true
   }
+  if (event.clientKind !== undefined) self.clientKind = event.clientKind
   return {
     state: {
       ...createInitialState(event.selfPeerId, event.selfInstallId),

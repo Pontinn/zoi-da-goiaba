@@ -21,6 +21,7 @@ export type MessageType =
   | 'PONG'
   | 'CURSOR_MOVE'
   | 'CURSOR_END'
+  | 'MEDIA_CUT'
 
 export interface Envelope<T = unknown> {
   v: typeof PROTOCOL_VERSION
@@ -48,6 +49,14 @@ export interface RosterMember {
   nickname: string
   joinedAt: number
   isOwner: boolean
+  /**
+   * 'desktop' | 'mobile' (`CLIENT_KIND_*` em config.ts). Tipo ABERTO e opcional:
+   * ausente = admitido por um dono antigo (ou cliente antigo). Valor
+   * desconhecido vale como desktop para as regras de midia.
+   */
+  clientKind?: string
+  /** sha256 base64url da chave de reentrada desta sessao (so celular). */
+  rejoinKeyHash?: string
 }
 
 /** O nickname e apenas rotulo de UI; a chave do banimento e o installId. */
@@ -90,6 +99,21 @@ export interface JoinRequestPayload {
   nickname: string
   memberPeerId: string
   installId: string
+  /** 'desktop' | 'mobile'. Ausente = cliente antigo. Tipo aberto. */
+  clientKind?: string
+  /** sha256 base64url da chave de reentrada desta sessao (so celular). */
+  rejoinKeyHash?: string
+  /**
+   * Reentrada: peerIds anteriores + chaves em claro (so vao ao dono). Ate 2
+   * itens, mais recente primeiro: cobre a tentativa admitida cujo JOIN_ACCEPT
+   * se perdeu.
+   */
+  rejoin?: RejoinProof[]
+}
+
+export interface RejoinProof {
+  previousPeerId: string
+  key: string
 }
 
 export interface JoinAcceptPayload {
@@ -196,6 +220,13 @@ export interface OwnerTransferPayload {
   rosterVersion: number
 }
 
+/** Transmissor -> UM celular: a copia daquele celular foi cortada. */
+export interface MediaCutPayload {
+  txId: string
+  /** Tipo aberto. Conhecido: 'sender_cpu'. */
+  reason: string
+}
+
 export type LeavePayload = Record<string, never>
 
 export interface PingPayload {
@@ -222,6 +253,7 @@ export interface PayloadByType {
   PONG: PongPayload
   CURSOR_MOVE: CursorMovePayload
   CURSOR_END: CursorEndPayload
+  MEDIA_CUT: MediaCutPayload
 }
 
 /** Mensagem ja validada, sem o envelope de transporte. */
@@ -301,8 +333,36 @@ export const MESSAGE_TYPES: readonly MessageType[] = [
   'PING',
   'PONG',
   'CURSOR_MOVE',
-  'CURSOR_END'
+  'CURSOR_END',
+  'MEDIA_CUT'
 ]
+
+/** Tamanho maximo de `clientKind` (tipo aberto, mas limitado). */
+export const CLIENT_KIND_MAX_LENGTH = 16
+/** Tamanho maximo de `MEDIA_CUT.reason`. */
+export const MEDIA_CUT_REASON_MAX_LENGTH = 32
+/** Itens de `JOIN_REQUEST.rejoin` (mais recente primeiro). */
+export const REJOIN_PROOFS_MAX = 2
+
+/** 32 bytes (chave) ou sha256 (hash) em base64url sem padding = 43 chars. */
+const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/
+
+function isBase64Url43(value: unknown): value is string {
+  return isString(value) && BASE64URL_43.test(value)
+}
+
+function isOptionalClientKind(value: unknown): boolean {
+  return value === undefined || (isString(value) && value.length <= CLIENT_KIND_MAX_LENGTH)
+}
+
+function isRejoinProof(value: unknown): value is RejoinProof {
+  return (
+    isRecord(value) &&
+    isString(value['previousPeerId']) &&
+    value['previousPeerId'].length > 0 &&
+    isBase64Url43(value['key'])
+  )
+}
 
 export function isRosterMember(value: unknown): value is RosterMember {
   return (
@@ -312,7 +372,10 @@ export function isRosterMember(value: unknown): value is RosterMember {
     isString(value['installId']) &&
     isString(value['nickname']) &&
     isFiniteNumber(value['joinedAt']) &&
-    isBoolean(value['isOwner'])
+    isBoolean(value['isOwner']) &&
+    // Aditivos e ABERTOS: ausente ou string. Cliente antigo nao olha os campos.
+    (value['clientKind'] === undefined || isString(value['clientKind'])) &&
+    (value['rejoinKeyHash'] === undefined || isString(value['rejoinKeyHash']))
   )
 }
 
@@ -336,7 +399,13 @@ export function isJoinRequestPayload(value: unknown): value is JoinRequestPayloa
     isString(value['memberPeerId']) &&
     value['memberPeerId'].length > 0 &&
     isString(value['installId']) &&
-    value['installId'].length > 0
+    value['installId'].length > 0 &&
+    isOptionalClientKind(value['clientKind']) &&
+    (value['rejoinKeyHash'] === undefined || isBase64Url43(value['rejoinKeyHash'])) &&
+    (value['rejoin'] === undefined ||
+      (isArrayOf(value['rejoin'], isRejoinProof) &&
+        value['rejoin'].length >= 1 &&
+        value['rejoin'].length <= REJOIN_PROOFS_MAX))
   )
 }
 
@@ -463,6 +532,16 @@ export function isPingPayload(value: unknown): value is PingPayload {
   return isRecord(value) && isFiniteNumber(value['seq'])
 }
 
+export function isMediaCutPayload(value: unknown): value is MediaCutPayload {
+  return (
+    isRecord(value) &&
+    isString(value['txId']) &&
+    value['txId'].length > 0 &&
+    isString(value['reason']) &&
+    value['reason'].length <= MEDIA_CUT_REASON_MAX_LENGTH
+  )
+}
+
 const PAYLOAD_GUARDS: { [K in MessageType]: (value: unknown) => value is PayloadByType[K] } = {
   JOIN_REQUEST: isJoinRequestPayload,
   JOIN_ACCEPT: isJoinAcceptPayload,
@@ -480,7 +559,8 @@ const PAYLOAD_GUARDS: { [K in MessageType]: (value: unknown) => value is Payload
   PING: isPingPayload,
   PONG: isPingPayload,
   CURSOR_MOVE: isCursorMovePayload,
-  CURSOR_END: isCursorEndPayload
+  CURSOR_END: isCursorEndPayload,
+  MEDIA_CUT: isMediaCutPayload
 }
 
 /** Verifica apenas a casca do envelope, sem olhar o payload. */

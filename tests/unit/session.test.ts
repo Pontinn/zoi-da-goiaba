@@ -291,6 +291,11 @@ describe('session / dial-back da admissao no lado do DONO', () => {
     return harness
   }
 
+  it('createRoom grava o clientKind do proprio dono no roster (7.1)', async () => {
+    const { session } = await ownerSession()
+    expect(session.getState().members[0]).toMatchObject({ isOwner: true, clientKind: 'desktop' })
+  })
+
   it('canal de admissao que nao abre em 4s faz o dono discar de volta', async () => {
     const { session, dialbacks } = await ownerSession()
     internals(session).handleDoorConnection(
@@ -397,6 +402,25 @@ describe('session / dial-back da admissao no lado de QUEM ENTRA', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('JOIN_REQUEST do PC leva clientKind desktop e nenhum campo de reentrada (7.1)', async () => {
+    const { session } = makeSession()
+    const promise = session.joinRoom(CODE)
+    await vi.advanceTimersByTimeAsync(1)
+    const reverse = new FakeConnection(DOOR_ID)
+    internals(session).handleIncomingMeshConnection(reverse)
+    reverse.open = true
+    reverse.emit('open')
+    const [request] = reverse.sent as Array<{ payload: Record<string, unknown> }>
+    expect(request?.payload).toEqual({
+      nickname: 'Eu',
+      memberPeerId: SELF,
+      installId: 'i-me',
+      clientKind: 'desktop'
+    })
+    reverse.emit('data', createEnvelope('JOIN_ACCEPT', acceptPayload(), DOOR_ID, 0))
+    await promise
   })
 
   it('o canal reverso do door completa o ingresso', async () => {
