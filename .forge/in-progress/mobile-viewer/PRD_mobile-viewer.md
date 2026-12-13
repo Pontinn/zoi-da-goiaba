@@ -20,8 +20,8 @@ created: 2026-12-13
 ## Baseline (ancora de drift)
 
 - **HEAD**: `e0653a5edd3665aeffd9de26cbe1b83bddce2d45` (base de `main`; branch `feature/mobile-viewer`)
-- **Fingerprint IDEA_mobile-viewer.md** (sha256): `6b4b31a4d8bffdc82707f9bc9547f76361b31b049a87a15a32d0ee553081bbd9` (git hash-object: `44b1dc7c2ff03f5f39d25fe8014531887a26a3a6`)
-- **Fingerprint CONTEXT_mobile-viewer.md** (sha256): `5fa59ef21877dc66dc2c1bcc829cb0a82bf1a5d54f597c6f2e6e5f9f843ea649` (git hash-object: `080ba8e0373b5d0cc86745210a9627a40be2203b`)
+- **Fingerprint IDEA_mobile-viewer.md** (sha256): `ddb87dd43d57d7dd338f33a54d82d8acfe68b094f553e886d7648b00ab7ef4a3` (git hash-object: `90a0fdc80ba854b103dbca328ee5b3bbd88daade`)
+- **Fingerprint CONTEXT_mobile-viewer.md** (sha256): `5bd73dda78caa9a8da265d17920605e499fa95d20235429ecbcc63ccc49189b8` (git hash-object: `63efcc81a1ef47bd4844eef403e27300599d569a`)
 - Onde IDEA e CONTEXT divergirem, a IDEA prevalece.
 
 ---
