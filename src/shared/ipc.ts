@@ -108,6 +108,8 @@ export type AudioExclusionUnavailableReason =
   | 'worker-spawn-failed'
   /** O probe ou a ativacao do WASAPI devolveu erro. */
   | 'activation-failed'
+  /** Viewer movel: nao existe captura de audio no celular (mobile-bridge). */
+  | 'mobile'
 
 export type AudioExclusionStartResult =
   | { mode: 'process-exclusion'; sampleRate: 48000; channels: 2; captureId: string }
