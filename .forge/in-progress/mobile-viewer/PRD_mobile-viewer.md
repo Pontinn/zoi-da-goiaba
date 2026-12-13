@@ -14,12 +14,13 @@ created: 2026-12-13
 | 2026-12-13 | 2 | Respostas do usuario incorporadas (A14 a A19 na IDEA secao 11): limiares aceitos (A14), kick/ban do celular (A15, base D12), reentrada com numero finito de tentativas (A16), tela de WebView antigo (A17), regra "o celular paga primeiro" sob CPU apertada (A18, novos RF-A44 a RF-A47 e AC-A19), mudo nao lembrado e configuracoes = so apelido (A19). Marcas `[ASSUMPTION]` e perguntas Q-02, Q-03, Q-04, Q-06 resolvidas. Review aplicado: medicao primaria da sonda por contagem de portas do SO por arvore de processos com espera de acomodacao e diagnostico complementar de objetos WebRTC (RNF-01, RF-B04, RF-B05, AC-B01, AC-B02); sessao longa fixada em 10 rodadas de churn (RF-B03, AC-B03); chamada dentro da janela legitima de resposta nunca e fechada (RF-B06, novo RF-B20); recusa por D8 entra nos casos que o transmissor fecha (RF-B06, AC-B04); caso NOVO por corrida de fallback (AC-B09); RNF-02 por PC receptor com controle e ressalva de timeout; RNF-05 com relogio e exclusao de "esperar o fantasma"; RF-A43 com versao minima numerica; todo AC etiquetado `[AUTO]`/`[MANUAL-APARELHO]` e RNF-10 reescrito; RF-B13 dividido; RF-B12 com o texto do CONTEXT 9.2; RNF-03 com janela de estabilidade; novos AC para RF-A07, RF-A31, RF-A33, RF-A40/A41 e RNF-08; RF-A27 sem custo aceito nem identificador interno. Baseline re-ancorado. |
 | 2026-12-13 | 3 | IDEA ganhou A20 a A24. Novos RF-A49 (tela acordada so assistindo, A21), RF-A50 (recusa com sala em versao antiga, A22), RF-A51 (reabrir ate 120 s apos o Android matar o app, A23), RF-A52 (retomar a mesma transmissao apos reentrada, A24, decisao autonoma do orquestrador, o usuario pode vetar no gate da SPEC); RNF-08 atualizado para A20 (chave propria fora do repositorio); novos AC-A25 a AC-A28; Q-07 resolvida (aceita pelo usuario no gate do PRD) e RF-A47 sem `[ASSUMPTION]`. Baseline re-ancorado. |
 | 2026-12-13 | 4 | RF-A50 e AC-A26 ajustados por viabilidade tecnica (decisao do orquestrador, intencao de A22 intacta): o celular nao fica na sala ao detectar PC antigo, sai limpo e mostra o aviso; com dono atualizado a recusa ocorre sem o celular aparecer em roster algum; com dono antigo e aceita uma aparicao breve, limitada a 5 s. Fingerprints de IDEA e CONTEXT inalterados. |
+| 2026-12-13 | 5 | IDEA ganhou D20 (defeito achado na medicao do vazamento: quem entra as vezes nao ve transmissao ja no ar, corrigido nesta feature). Novos RF-B21, RF-B22 e AC-B14; escopo, objetivo e desconhecidos atualizados. Baseline re-ancorado. |
 
 ## Baseline (ancora de drift)
 
 - **HEAD**: `e0653a5edd3665aeffd9de26cbe1b83bddce2d45` (base de `main`; branch `feature/mobile-viewer`)
-- **Fingerprint IDEA_mobile-viewer.md** (sha256): `59cb38b5f9559d59e9c89d6f18b4212327f426b060c25b6fb6a99520ad67d4cc` (git hash-object: `79988ff962c11194c0f215effd0f9c32bdee2b65`)
-- **Fingerprint CONTEXT_mobile-viewer.md** (sha256): `7b28c212327625b383fd9877815539d55aa36f589e1e74faba9f8fc7eb2755d6` (git hash-object: `4ab9c1a0fb090190f5f4c0175b59d1c3af5e68ba`)
+- **Fingerprint IDEA_mobile-viewer.md** (sha256): `fb2f4a18cb95f0b48df03ecad3a80af9f30212f5f26dd6264da89311896edf76` (git hash-object: `d50ee8faffce3dff883de222193cbfb7ae277d82`)
+- **Fingerprint CONTEXT_mobile-viewer.md** (sha256): `68fe21d2d59e7967e8fb74e9b07023c4123be6bffb5dfd95863aeabcfea4c86b` (git hash-object: `e7bb1518645abc58c0cb87be5a3d8fe7b92d859f`)
 - Onde IDEA e CONTEXT divergirem, a IDEA prevalece.
 
 ---
@@ -29,6 +30,8 @@ created: 2026-12-13
 **Problema (Parte A)**: hoje so um PC entra numa sala do Zoi da Goiaba. Os amigos do grupo que nem sempre estao no PC na hora do filme ou do jogo ficam de fora. Nas palavras do Pontin: "o celular so assiste, e nao tem funcionalidade de ponteiro mas ele pode ver o dos outros".
 
 **Problema (Parte B)**: o Pontin identificou um vazamento de portas de rede no app: as portas ficam abertas e vao se acumulando durante o uso (app aberto). Ele pediu a correcao na mesma feature. A leitura de codigo (CONTEXT secao 9) confirmou varios pontos onde conexoes sao criadas e nao fechadas; QUAL deles explica o acumulo observado e DESCONHECIDO e so a medicao dira. Como o viewer movel reaproveita o mesmo codigo de renderer, o vazamento tambem o afetaria (e a reentrada automatica do celular pode agrava-lo).
+
+**Defeito achado na medicao (D20)**: a medicao de base do vazamento descobriu que quem entra numa sala com transmissao ja no ar as vezes nao a ve; esta dentro do escopo por D20 (ordem do Pontin) e trava o teste final de D19; o celular depende disso porque reentra o tempo todo (D11).
 
 **Para quem**: o grupo de amigos do Pontin (distribuicao manual, sem loja).
 
@@ -72,6 +75,7 @@ created: 2026-12-13
 - Correcao do vazamento de portas/conexoes durante o uso, no codigo compartilhado PC/celular, cobrindo todos os pontos confirmados em leitura de codigo (A10): C1, C1b, C1c, C2, C3, C4 e o defeito do PeerJS 1.5.5 que fecha so metade das conexoes de um membro (contornado no NOSSO codigo, sem alterar a biblioteca nem trocar de versao). Os suspeitos S1-S4 entram se a medicao mostrar que acumulam.
 - Sair limpo ao fechar a janela do app de PC (A11).
 - Sonda automatica que conta conexoes/portas vivas e prova o criterio D19.
+- Correcao do defeito achado pela medicao do vazamento: quem entra numa sala com transmissao ja no ar as vezes nao a ve (D20, RF-B21 e RF-B22).
 
 **Fora de escopo / NAO fazer:**
 - Celular como transmissor (captura de tela movel): inviavel pelo browser; seria app nativo separado.
@@ -222,6 +226,8 @@ Cada item abaixo e um ponto CONFIRMADO POR LEITURA DE CODIGO (objeto criado e ca
 - **RF-B18** `[SHOULD]` Depois de fechar o app, nenhum processo do app (renderer, GPU, utility, worker de audio) deve continuar com portas abertas; que sobreviva algo ao fechamento e INCERTO (P14: o Pontin nao lembra) e so se confirma por medicao. Se a medicao achar algo, vira achado a corrigir; se nao, nada a fazer.
 - **RF-B19** `[MUST]` No celular, o equivalente de fechar e o que D11/A3 ja definem (segundo plano nao e fechar); A11 se aplica a PC.
 - **RF-B20** `[MUST]` (janela legitima, regressao de RF-B06) Uma chamada de saida ainda dentro da janela legitima de resposta NUNCA pode ser fechada pela limpeza: o espectador pode esperar ate `CALL_METADATA_WAIT_MS` (5 s) pelo TX_START antes de atender, e um pull pode legitimamente substituir a chamada. So se fecha o que passou da janela ou foi descartado.
+- **RF-B21** `[MUST]` (D20) Um membro que entra numa sala onde ja ha transmissao ao vivo deve SEMPRE passar a ver essa transmissao (a entrada dela na lista de transmissoes) e poder assisti-la, sem que ninguem precise reiniciar a transmissao nem reentrar. Contexto medido (fato): 3 travas em 36 entradas ao longo de 5 execucoes do cenario de ciclo, mais 1 vez com so 2 pessoas na sala; quem entrou tinha o transmissor no roster com a malha aberta nos dois sentidos, nao tinha a entrada da transmissao e descartou as chamadas de midia do transmissor por falta do anuncio correspondente. O MECANISMO da perda do anuncio NAO e conhecido (hipotese nao provada); o requisito e sobre o resultado.
+- **RF-B22** `[MUST]` (D20) A correcao do RF-B21 NAO pode criar entradas de transmissao duplicadas, nem som/toast duplicado de "comecou a transmitir" para membros que ja conheciam a transmissao, nem conexoes de midia extras (deve manter o criterio de vazamento D19).
 
 ### Fora de escopo explicito (resumo de `[WON'T]`)
 
@@ -302,6 +308,7 @@ Etiquetas: `[AUTO]` = verificavel em automacao (harness Chromium, emulador ou El
 - **AC-B11** `[AUTO]` (RF-B15, RF-B16, RNF-04) Dado um PC membro de uma sala, quando fecha a janela do app, entao os outros membros veem a saida em menos de 2 s, e a sonda por processo nao encontra portas do app abertas depois do fechamento.
 - **AC-B12** `[AUTO]` (RF-B17) Dado o app fechado no meio de uma transmissao, ou sendo dono, entao ocorre a mesma sequencia de uma saida voluntaria (transmissao termina, novo dono eleito).
 - **AC-B13** `[AUTO]` (RF-B13, RF-B13b, RF-B18) Dada a medicao dos suspeitos S1-S4 e do estado pos-fechamento, entao ha um registro do resultado (acumulou / nao acumulou) que decide se entram no conserto; nenhum e declarado causa sem medicao.
+- **AC-B14** `[AUTO]` (RF-B21, RF-B22) Dado A transmitindo e B entrando e saindo 40 vezes seguidas, entao nas 40 entradas a transmissao de A aparece para B dentro do tempo normal de entrada; um terceiro membro C que permaneceu na sala nao ve entrada duplicada nem notificacao/som duplicado; e as contagens de portas/conexoes seguem cumprindo D19.
 
 ## Perguntas em Aberto
 
@@ -320,6 +327,7 @@ Etiquetas: `[AUTO]` = verificavel em automacao (harness Chromium, emulador ou El
 - **U-04** Qual tipo de porta/objeto vaza (UDP de ICE, WebSocket de sinalizacao, portas do processo main) e se uma `RTCPeerConnection` sem resposta fica em `new` para sempre no Chromium: hipoteses a medir (CONTEXT secao 8, itens 11 e 12). O processo main nao abre servidor de rede (lido, nao medido).
 - **U-05** Se o acumulo aparece sem transmissao (so malha de dados) ou so com transmissao, e com que tamanho de sala/churn (CONTEXT secao 8, itens 13 e 14): a sonda deve cobrir os dois cenarios.
 - **U-06** Se a sala cheia hoje de fato barraria a reentrada do celular pela vaga antiga (A12): hipotese do CONTEXT, nao medida; o requisito vale de qualquer forma.
+- **U-07** Mecanismo da perda do anuncio de transmissao para quem entra (hipotese nao provada): o requisito RF-B21 e sobre o resultado, nao sobre a causa.
 
 ### Perguntas tecnicas para a SPEC (nao para o usuario)
 

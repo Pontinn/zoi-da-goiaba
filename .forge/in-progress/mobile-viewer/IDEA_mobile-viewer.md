@@ -32,6 +32,7 @@ Permitir que um celular ASSISTA a transmissao de um PC no Zoi da Goiaba, "assim 
 - D7 (2026-11-09): codec com celular na sala: opcao (a). O transmissor envia ao celular uma COPIA PROPRIA no codec que ele decodifica; os PCs continuam no melhor codec deles. A presenca do celular NAO pode rebaixar a qualidade PC-PC. ("vamo de A")
 - D17 (2026-12-13): o Pontin identificou um VAZAMENTO DE PORTAS no app e mandou corrigir NESTA MESMA feature ("ja eu identifiquei um vazamento de portas no app tbm. ja corrija na mesma feature"). Sintoma relatado: portas de rede do app ficam abertas / vao se acumulando DURANTE O USO (app aberto). Causa ainda NAO investigada: e hipotese ate o forge-context apontar no codigo onde conexoes/sockets deixam de ser fechados. Vale para o app de PC (e, por heranca do mesmo codigo de renderer, para o celular).
 - D18 (2026-12-13): a branch `feature/mobile-viewer` nasce da `main` (o fix `audio-clock-drift` segue na branch dele, fora desta feature).
+- D20 (2026-12-13): a medicao de base do vazamento achou um defeito do app fora da SPEC e o Pontin mandou CORRIGIR NESTA FEATURE ("Corrigir nesta feature"). Sintoma medido: quem entra numa sala as vezes NAO VE uma transmissao que ja esta no ar (3 travas em 36 entradas ao longo de 5 execucoes do cenario de ciclo, mais 1 vez com so 2 pessoas na sala). Evidencia (dump test-results/net-probe/cycle-stall-10.json): quem entrou tem o transmissor no roster com a malha aberta nos dois sentidos, nao tem a entrada da transmissao, e descartou 2 chamadas de midia dele com "chamada sem TX_START correspondente descartada"; o TX_START de boas-vindas nunca chegou e o app nao reenvia. O MECANISMO da perda e HIPOTESE nao provada (mensagem escrita no link promovido primeiro, que o outro lado fecha no desempate de direcao). Criterio: quem entra numa sala com transmissao ativa SEMPRE passa a ve-la. Exemplo: A transmitindo, B entra e sai 40 vezes seguidas -> nas 40 a miniatura/entrada da transmissao de A aparece para B (hoje falharia umas 3). Motivo de entrar aqui: trava o teste final do vazamento (D19) e o celular depende disso (reentra o tempo todo, D11).
 
 ## 3. Escopo
 
@@ -42,6 +43,7 @@ In-scope (v1):
 - Correcao do vazamento de portas de rede do app durante o uso (D17), no codigo compartilhado PC/celular, cobrindo todos os pontos confirmados (A10).
 - Sair limpo ao fechar a janela do app de PC (A11).
 - Sonda automatica que conta conexoes/portas vivas, para provar o criterio de D19.
+- Correcao da transmissao ativa que as vezes nao aparece para quem entra (D20).
 
 Out-of-scope / NAO fazer:
 - Celular como transmissor (captura de tela movel). Inviavel pelo browser; seria app nativo separado.
@@ -96,6 +98,7 @@ Out-of-scope / NAO fazer:
 
 ## 10. Prioridades
 
+- Must-have (D20): quem entra numa sala com transmissao ativa sempre a ve.
 - Must-have (D17, A10, D19): corrigir o vazamento de portas de rede durante o uso, com sonda que prove o criterio. Must-have (A11): sair limpo ao fechar. Must-have (A12): reentrada nao barrada pela propria vaga. A13 (botao Colar no celular): desejavel.
 - Must-have (D16): entrar por codigo, assistir com audio (mudo disponivel), ver ponteiros dos outros, aviso claro quando a P2P nao fecha, reentrada automatica ao voltar do segundo plano, PCs sem perda de qualidade (D7), uma transmissao por vez (D8).
 - Nice-to-have: (nenhum declarado ainda)
