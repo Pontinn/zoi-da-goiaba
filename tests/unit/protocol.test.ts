@@ -5,6 +5,7 @@ import {
   isCursorEndPayload,
   isCursorMovePayload,
   isEnvelope,
+  isJoinRejectPayload,
   isJoinRequestPayload,
   isMediaCutPayload,
   isQualityUpdatePayload,
@@ -479,5 +480,30 @@ describe('protocol / tipo de cliente e reentrada (aditivos)', () => {
     const envelope = createEnvelope('JOIN_REQUEST', request, 'm-new', 1)
     expect(envelope).toEqual({ v: 1, type: 'JOIN_REQUEST', from: 'm-new', ts: 1, payload: request })
     expect(validateEnvelope(envelope, 'm-new')).toMatchObject({ ok: true, seq: null })
+  })
+})
+
+// --- mobile-viewer Feature 7.4: outdated_member e QUALITY_UPDATE.clientKind ---
+
+describe('protocol / regra de versao (7.4)', () => {
+  it('JOIN_REJECT outdated_member com e sem nicknames; limites de tamanho', () => {
+    expect(isJoinRejectPayload({ reason: 'outdated_member' })).toBe(true)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: ['Leo'] })).toBe(true)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: ['x'.repeat(25)] })).toBe(
+      false
+    )
+    expect(
+      isJoinRejectPayload({ reason: 'outdated_member', nicknames: Array(9).fill('a') })
+    ).toBe(false)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: [1] })).toBe(false)
+    expect(isJoinRejectPayload({ reason: 'room_full' })).toBe(true)
+  })
+
+  it('QUALITY_UPDATE aceita clientKind opcional ate 16 chars', () => {
+    const quality = { level: 'good', rttMs: 10, inboundBitrateKbps: null }
+    expect(isQualityUpdatePayload(quality)).toBe(true)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 'mobile' })).toBe(true)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 'x'.repeat(17) })).toBe(false)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 2 })).toBe(false)
   })
 })

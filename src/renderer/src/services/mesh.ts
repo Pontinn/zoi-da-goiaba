@@ -11,6 +11,7 @@
 import type { DataConnection } from 'peerjs'
 import {
   MESH_CLOSE_FLUSH_GRACE_MS,
+  MESH_DRAIN_POLL_MS,
   MESH_RACE_GRACE_MS,
   MESH_RACE_RESEND_MAX,
   MESH_RACE_TRACE_MAX
@@ -433,6 +434,35 @@ export class Mesh {
       Date.now(),
       this.nextSeq++
     )
+  }
+
+  /**
+   * Feature 7.4 caso 2: resolve quando o link ATIVO com o par nao tem mais nada
+   * pendente (fila interna do PeerJS `bufferSize` E `dataChannel.bufferedAmount`
+   * zerados) ou no prazo `maxMs`. Sem link ativo resolve na hora. Nunca rejeita.
+   * `bufferedAmount` 0 = entregue ao SCTP, nao recebido: quem chama soma folga.
+   */
+  drain(peerId: string, maxMs: number): Promise<void> {
+    const deadline = Date.now() + maxMs
+    return new Promise((resolve) => {
+      const check = (): void => {
+        // `bufferSize` existe nas conexoes serializadas do PeerJS (o getter
+        // fica na subclasse BufferedConnection, fora do tipo base).
+        const connection = this.entries.get(peerId)?.active?.connection as
+          | (DataConnection & { bufferSize?: number })
+          | undefined
+        const pending =
+          connection !== undefined &&
+          ((connection.bufferSize ?? 0) > 0 ||
+            (connection.dataChannel?.bufferedAmount ?? 0) > 0)
+        if (!pending || Date.now() >= deadline) {
+          resolve()
+          return
+        }
+        setTimeout(check, MESH_DRAIN_POLL_MS)
+      }
+      check()
+    })
   }
 
   /** Envia para um par especifico; enfileira se o canal ainda nao abriu. */

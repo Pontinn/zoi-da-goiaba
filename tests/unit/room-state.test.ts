@@ -2027,3 +2027,83 @@ describe('room-state / guardas do celular e MEDIA_CUT (7.3)', () => {
     expect(kinds(result.effects)).toEqual(['log', 'closeConnection'])
   })
 })
+
+// --- mobile-viewer Feature 7.4: clientKinds pelo QUALITY_UPDATE --------------
+
+describe('room-state / sinal de versao por QUALITY_UPDATE (7.4)', () => {
+  const quality = (clientKind?: string): ProtocolMessage => ({
+    type: 'QUALITY_UPDATE',
+    payload: {
+      level: 'good',
+      rttMs: 10,
+      inboundBitrateKbps: null,
+      ...(clientKind !== undefined ? { clientKind } : {})
+    }
+  })
+  const room = (selfKind?: string): RoomState =>
+    joinedState(
+      'me',
+      [
+        member('owner', 0, true),
+        { ...member('me', 1), ...(selfKind !== undefined ? { clientKind: selfKind } : {}) },
+        member('velho', 2)
+      ],
+      'owner'
+    )
+
+  it('grava string (cliente novo) ou null (QUALITY_UPDATE sem o campo)', () => {
+    const novo = reduce(room(), { kind: 'MESSAGE', from: 'velho', message: quality('desktop'), now: 2 })
+    expect(novo.state.clientKinds).toEqual({ velho: 'desktop' })
+    const antigo = reduce(room(), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(antigo.state.clientKinds).toEqual({ velho: null })
+  })
+
+  it('celular avisa UMA vez quando um membro se revela antigo; PC nunca avisa', () => {
+    const first = reduce(room('mobile'), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(first.effects).toEqual([
+      {
+        kind: 'showToast',
+        tone: 'warning',
+        text: 'velho esta com o Zoi antigo; o video pode falhar.'
+      }
+    ])
+    const second = reduce(first.state, { kind: 'MESSAGE', from: 'velho', message: quality(), now: 3 })
+    expect(second.effects).toEqual([])
+    const pc = reduce(room('desktop'), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(pc.effects).toEqual([])
+  })
+
+  it('LOCAL_QUALITY anuncia o clientKind proprio no broadcast', () => {
+    const result = reduce(room(), {
+      kind: 'LOCAL_QUALITY',
+      level: 'good',
+      rttMs: 5,
+      inboundBitrateKbps: null,
+      decodes: ['VP8'],
+      clientKind: 'desktop',
+      now: 2
+    })
+    expect(broadcasts(result.effects)[0]).toMatchObject({
+      type: 'QUALITY_UPDATE',
+      payload: { clientKind: 'desktop', decodes: ['VP8'] }
+    })
+  })
+
+  it('QUALITY_UPDATE de fora do roster nao grava clientKinds', () => {
+    const result = reduce(room(), { kind: 'MESSAGE', from: 'estranho', message: quality(), now: 2 })
+    expect(result.state.clientKinds).toEqual({})
+  })
+
+  it('membro removido pelo dono leva junto a entrada de clientKinds', () => {
+    const owner = ownerState([member('owner', 0, true), member('velho', 2)])
+    const known = reduce(owner, { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 }).state
+    expect(known.clientKinds).toEqual({ velho: null })
+    const left = reduce(known, {
+      kind: 'MESSAGE',
+      from: 'velho',
+      message: { type: 'LEAVE', payload: {} },
+      now: 3
+    }).state
+    expect(left.clientKinds).toEqual({})
+  })
+})

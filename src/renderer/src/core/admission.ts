@@ -1,7 +1,10 @@
 // Admissao no door peer (SPEC 5.A + 5c): decide JOIN_ACCEPT ou JOIN_REJECT.
 // Modulo puro; a autoridade e SEMPRE o cliente do dono.
+import { CLIENT_KIND_MOBILE } from '@shared/config'
 import {
   isJoinRequestPayload,
+  OUTDATED_NICKNAME_MAX_LENGTH,
+  OUTDATED_NICKNAMES_MAX,
   PROTOCOL_VERSION,
   type BanEntry,
   type JoinAcceptPayload,
@@ -25,6 +28,12 @@ export interface AdmissionContext {
    * `hash: null` = nao calculavel (vale como chave errada).
    */
   rejoinHashesOfRequest?: ReadonlyArray<{ previousPeerId: string; hash: string | null }>
+  /**
+   * Feature 7.4 caso 1: apelidos dos membros que o DONO sabe, por evidencia
+   * positiva, estarem com versao antiga (calculado pela Session). Celular
+   * candidato com lista nao vazia e recusado com `outdated_member`.
+   */
+  outdatedMemberNicknames?: readonly string[]
 }
 
 export type AdmissionDecision =
@@ -61,6 +70,21 @@ export function admit(raw: unknown, context: AdmissionContext): AdmissionDecisio
   // Banimento e chaveado pelo installId, comparacao exata (RF-08/RF-33).
   if (context.banList.some((entry) => entry.installId === payload.installId)) {
     return { reject: { reason: 'banned' } }
+  }
+
+  // Feature 7.4 caso 1: celular nao entra em sala com PC desatualizado
+  // conhecido. Decidido ANTES de qualquer OWNER_ADMIT: nada entra no roster.
+  // PC candidato nunca recebe este motivo (enum fechado no cliente antigo).
+  const outdated = context.outdatedMemberNicknames ?? []
+  if (payload.clientKind === CLIENT_KIND_MOBILE && outdated.length > 0) {
+    return {
+      reject: {
+        reason: 'outdated_member',
+        nicknames: outdated
+          .slice(0, OUTDATED_NICKNAMES_MAX)
+          .map((nickname) => nickname.slice(0, OUTDATED_NICKNAME_MAX_LENGTH))
+      }
+    }
   }
 
   const existing = context.members.find((member) => member.peerId === payload.memberPeerId)

@@ -87,7 +87,16 @@ export type RosterChangeKind =
   | 'timeout'
   | 'nickname'
   | 'transfer'
-export type JoinRejectReason = 'room_full' | 'banned' | 'version_mismatch' | 'invalid_payload'
+/**
+ * `outdated_member` (mobile-viewer) so e enviado a candidato `clientKind ===
+ * 'mobile'` (sempre versao nova). Enum FECHADO: PC antigo nunca recebe.
+ */
+export type JoinRejectReason =
+  | 'room_full'
+  | 'banned'
+  | 'version_mismatch'
+  | 'invalid_payload'
+  | 'outdated_member'
 export type ModRemoveMode = 'kick' | 'ban'
 export type TxStopReason = 'manual' | 'source_switch' | 'leaving'
 
@@ -126,6 +135,8 @@ export interface JoinAcceptPayload {
 
 export interface JoinRejectPayload {
   reason: JoinRejectReason
+  /** So com `outdated_member`: apelidos dos PCs desatualizados (ate 8). */
+  nicknames?: string[]
 }
 
 export interface HelloPayload {
@@ -209,6 +220,12 @@ export interface QualityUpdatePayload {
    * como ['VP8'].
    */
   decodes?: string[]
+  /**
+   * 'desktop' | 'mobile' de quem manda (mobile-viewer). Todo cliente novo manda
+   * a cada tick; QUALITY_UPDATE SEM o campo = evidencia positiva de cliente
+   * antigo (a v0.5.2 manda este tick sem ele). Tipo aberto.
+   */
+  clientKind?: string
 }
 
 export interface ModRemovePayload {
@@ -311,7 +328,8 @@ const JOIN_REJECT_REASONS: readonly JoinRejectReason[] = [
   'room_full',
   'banned',
   'version_mismatch',
-  'invalid_payload'
+  'invalid_payload',
+  'outdated_member'
 ]
 const MOD_REMOVE_MODES: readonly ModRemoveMode[] = ['kick', 'ban']
 const TX_STOP_REASONS: readonly TxStopReason[] = ['manual', 'source_switch', 'leaving']
@@ -343,6 +361,9 @@ export const CLIENT_KIND_MAX_LENGTH = 16
 export const MEDIA_CUT_REASON_MAX_LENGTH = 32
 /** Itens de `JOIN_REQUEST.rejoin` (mais recente primeiro). */
 export const REJOIN_PROOFS_MAX = 2
+/** `JOIN_REJECT.nicknames`: ate 8 apelidos de ate 24 chars. */
+export const OUTDATED_NICKNAMES_MAX = 8
+export const OUTDATED_NICKNAME_MAX_LENGTH = 24
 
 /** 32 bytes (chave) ou sha256 (hash) em base64url sem padding = 43 chars. */
 const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/
@@ -421,7 +442,14 @@ export function isJoinAcceptPayload(value: unknown): value is JoinAcceptPayload 
 }
 
 export function isJoinRejectPayload(value: unknown): value is JoinRejectPayload {
-  return isRecord(value) && isOneOf(value['reason'], JOIN_REJECT_REASONS)
+  return (
+    isRecord(value) &&
+    isOneOf(value['reason'], JOIN_REJECT_REASONS) &&
+    (value['nicknames'] === undefined ||
+      (isArrayOf(value['nicknames'], isString) &&
+        value['nicknames'].length <= OUTDATED_NICKNAMES_MAX &&
+        value['nicknames'].every((nickname) => nickname.length <= OUTDATED_NICKNAME_MAX_LENGTH)))
+  )
 }
 
 export function isHelloPayload(value: unknown): value is HelloPayload {
@@ -507,7 +535,8 @@ export function isQualityUpdatePayload(value: unknown): value is QualityUpdatePa
     (value['inboundBitrateKbps'] === null || isFiniteNumber(value['inboundBitrateKbps'])) &&
     // Aditivo e ABERTO pelo mesmo motivo do `videoCodec`: array de string basta,
     // nada de enum fechado aqui.
-    (value['decodes'] === undefined || isArrayOf(value['decodes'], isString))
+    (value['decodes'] === undefined || isArrayOf(value['decodes'], isString)) &&
+    isOptionalClientKind(value['clientKind'])
   )
 }
 

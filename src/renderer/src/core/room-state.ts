@@ -106,6 +106,12 @@ export interface RoomState {
    * grava e a UI ignora). Limpo por LOCAL_WATCHING daquele txId e por TX_STOP.
    */
   mediaCuts: Record<string, string>
+  /**
+   * Feature 7.4: peerId -> `clientKind` do ultimo QUALITY_UPDATE recebido dele.
+   * string = cliente novo; `null` = recebi QUALITY_UPDATE SEM o campo
+   * (evidencia POSITIVA de cliente antigo); sem chave = desconhecido.
+   */
+  clientKinds: Record<string, string | null>
 }
 
 export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomState {
@@ -127,7 +133,8 @@ export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomSta
     peerLinks: {},
     pendingHellos: [],
     announcedPeers: [],
-    mediaCuts: {}
+    mediaCuts: {},
+    clientKinds: {}
   }
 }
 
@@ -276,6 +283,8 @@ export interface LocalQualityEvent {
   inboundBitrateKbps: number | null
   /** O que ESTA maquina decodifica bem, anunciado de carona no mesmo tick. */
   decodes: VideoCodecId[]
+  /** Tipo deste cliente, de carona no mesmo tick (Feature 7.4). */
+  clientKind?: string
   now: number
 }
 
@@ -755,9 +764,29 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
               ...state.decodeCapabilities,
               [from]: normalizeDecodeAnnouncement(message.payload.decodes)
             }
+      const announcedKind = message.payload.clientKind ?? null
+      const sender = findMember(state, from)
+      const effects: Effect[] = []
+      // Feature 7.4 passo 3: o CELULAR ja na sala avisa UMA vez quando um membro
+      // se revela antigo (primeiro QUALITY_UPDATE sem o campo, e sem o campo no
+      // roster). PC nunca mostra este aviso.
+      if (
+        announcedKind === null &&
+        state.clientKinds[from] !== null &&
+        sender !== undefined &&
+        sender.clientKind === undefined &&
+        isMobileMember(findMember(state, state.selfPeerId))
+      ) {
+        effects.push({
+          kind: 'showToast',
+          tone: 'warning',
+          text: `${sender.nickname} esta com o Zoi antigo; o video pode falhar.`
+        })
+      }
       return {
         state: {
           ...state,
+          clientKinds: { ...state.clientKinds, [from]: announcedKind },
           decodeCapabilities,
           quality: {
             ...state.quality,
@@ -769,7 +798,7 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
             }
           }
         },
-        effects: []
+        effects
       }
     }
 
@@ -1083,6 +1112,7 @@ function applySnapshot(
     watching: withoutKeys(state.watching, removedPeerIds),
     quality: withoutKeys(state.quality, removedPeerIds),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, removedPeerIds),
+    clientKinds: withoutKeys(state.clientKinds, removedPeerIds),
     peerLinks,
     pendingHellos: stillPending,
     announcedPeers: change.announcedPeers
@@ -1334,6 +1364,7 @@ function applyOwnerTimeout(state: RoomState, ownerPeerId: string, now: number): 
     watching: withoutKeys(state.watching, [ownerPeerId]),
     quality: withoutKeys(state.quality, [ownerPeerId]),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, [ownerPeerId]),
+    clientKinds: withoutKeys(state.clientKinds, [ownerPeerId]),
     peerLinks: withoutKeys(timedOut.peerLinks, [ownerPeerId])
   }
   return {
@@ -1458,6 +1489,7 @@ function applyOwnerAdmitReplacing(
     watching: withoutKeys(state.watching, [ghostPeerId]),
     quality: withoutKeys(state.quality, [ghostPeerId]),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, [ghostPeerId]),
+    clientKinds: withoutKeys(state.clientKinds, [ghostPeerId]),
     peerLinks,
     announcedPeers,
     selfWatchingTxId: transmissions[state.selfWatchingTxId ?? ''] ? state.selfWatchingTxId : null
@@ -1533,6 +1565,7 @@ function removeMemberAsOwner(
     watching: withoutKeys(state.watching, [peerId]),
     quality: withoutKeys(state.quality, [peerId]),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, [peerId]),
+    clientKinds: withoutKeys(state.clientKinds, [peerId]),
     peerLinks: withoutKeys(state.peerLinks, [peerId]),
     announcedPeers: state.announcedPeers.filter((announced) => announced !== peerId),
     selfWatchingTxId: transmissions[state.selfWatchingTxId ?? ''] ? state.selfWatchingTxId : null
@@ -1737,7 +1770,8 @@ function applyLocalQuality(state: RoomState, event: LocalQualityEvent): ReducerR
             level: event.level,
             rttMs: event.rttMs,
             inboundBitrateKbps: event.inboundBitrateKbps,
-            decodes: event.decodes
+            decodes: event.decodes,
+            ...(event.clientKind !== undefined ? { clientKind: event.clientKind } : {})
           }
         }
       }

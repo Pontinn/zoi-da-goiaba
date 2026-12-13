@@ -6,6 +6,10 @@ import type { VideoCodecId } from '@shared/codecs'
 import {
   ADMISSION_IDLE_TIMEOUT_MS,
   CLIENT_KIND_DESKTOP,
+  LEAVE_DRAIN_SLACK_MS,
+  MESH_DRAIN_POLL_MS,
+  OUTDATED_LEAVE_DRAIN_MAX_MS,
+  OUTDATED_LEAVE_LINK_DEADLINE_MS,
   CLIENT_KIND_MOBILE,
   CODEC_LOG_EVERY_N_SAMPLES,
   DOOR_DIALBACK_AFTER_MS,
@@ -71,12 +75,34 @@ import { playSound } from './sound-player'
 
 export class JoinRejectedError extends Error {
   readonly reason: JoinRejectReason
+  /** So com `outdated_member`: apelidos dos PCs desatualizados. */
+  readonly nicknames: readonly string[]
 
-  constructor(reason: JoinRejectReason) {
-    super(JOIN_REJECT_MESSAGES[reason])
+  constructor(reason: JoinRejectReason, nicknames: readonly string[] = []) {
+    super(joinRejectMessage(reason, nicknames))
     this.name = 'JoinRejectedError'
     this.reason = reason
+    this.nicknames = nicknames
   }
+}
+
+/**
+ * Feature 7.4 caso 2: o celular foi admitido por um DONO de versao antiga e ja
+ * saiu da sala (LEAVE entregue). Nao derruba a sessao no catch do `joinRoom`:
+ * a saida ja passou pelo caminho voluntario com espera.
+ */
+export class OutdatedRoomError extends Error {
+  constructor() {
+    super('O dono da sala esta com o Zoi antigo no PC. Peca para atualizar o app do PC.')
+    this.name = 'OutdatedRoomError'
+  }
+}
+
+function joinRejectMessage(reason: JoinRejectReason, nicknames: readonly string[]): string {
+  if (reason === 'outdated_member' && nicknames.length > 0) {
+    return `Alguem nesta sala esta com o Zoi antigo no PC (${nicknames.join(', ')}). Peca para atualizar o app do PC.`
+  }
+  return JOIN_REJECT_MESSAGES[reason]
 }
 
 export class RoomNotFoundError extends Error {
@@ -112,7 +138,8 @@ export const JOIN_REJECT_MESSAGES: Record<JoinRejectReason, string> = {
   room_full: 'Sala cheia.',
   banned: 'Voce esta banido desta sala.',
   version_mismatch: 'Atualize o app para entrar nesta sala.',
-  invalid_payload: 'Nao foi possivel entrar na sala.'
+  invalid_payload: 'Nao foi possivel entrar na sala.',
+  outdated_member: 'Alguem nesta sala esta com o Zoi antigo no PC. Peca para atualizar o app do PC.'
 }
 
 export interface Toast {
@@ -250,6 +277,22 @@ async function hashRejoinProofs(
   )
 }
 
+/**
+ * Feature 7.4 caso 1: membros que o DONO sabe, por evidencia POSITIVA, estarem
+ * com versao antiga: nao e o proprio dono, sem `clientKind` no roster E com
+ * QUALITY_UPDATE recebido sem o campo. Sem QUALITY_UPDATE = desconhecido.
+ */
+export function outdatedMemberNicknames(state: RoomState): string[] {
+  return state.members
+    .filter(
+      (member) =>
+        member.peerId !== state.selfPeerId &&
+        member.clientKind === undefined &&
+        state.clientKinds[member.peerId] === null
+    )
+    .map((member) => member.nickname)
+}
+
 export class Session {
   private state: RoomState = createInitialState()
   private nickname = ''
@@ -286,6 +329,13 @@ export class Session {
   private toastSeq = 0
   /** Ingresso em andamento (rota o dial-back do dono para a admissao). */
   private pendingJoin: PendingJoin | null = null
+  /**
+   * Feature 7.4 caso 2: saida da sala de dono antigo em curso. Suprime sons e
+   * toasts do proprio celular ate o teardown.
+   */
+  private outdatedExit = false
+  /** Espera do LEAVE sair pelo link aberto antes do teardown (7.4 caso 2). */
+  private leaveDrain: Promise<void> | null = null
   /** Prazos de dial-back armados, um por canal de admissao recebido. */
   private readonly doorDialbackTimers = new Set<ReturnType<typeof setTimeout>>()
   /** Candidatos com dial-back em curso: no maximo um por vez para cada um. */
@@ -361,6 +411,8 @@ export class Session {
           // Carona do anuncio de codec (RF-05): TODO membro ja manda este
           // broadcast a cada 3s, inclusive quem nunca transmite.
           decodes: getLocalDecodeCodecs(),
+          // Feature 7.4: sinal de versao por membro, no mesmo tick.
+          clientKind: this.clientKind,
           now: Date.now()
         })
       }
@@ -570,6 +622,17 @@ export class Session {
         }
       }
 
+      // Feature 7.4 caso 2: o `admit` novo SEMPRE copia o `clientKind` do
+      // candidato; a PROPRIA entrada sem ele prova que quem admitiu e um dono
+      // antigo. Ausencia em OUTROS membros nao e sinal (PC novo admitido por
+      // dono antigo tambem fica sem o campo).
+      const selfEntry = accept.members.find((member) => member.peerId === selfPeerId)
+      const ownerIsOutdated =
+        this.clientKind === CLIENT_KIND_MOBILE &&
+        selfEntry !== undefined &&
+        selfEntry.clientKind === undefined
+      if (ownerIsOutdated) this.outdatedExit = true
+
       this.dispatch({
         kind: 'ROOM_JOINED',
         accept,
@@ -577,6 +640,11 @@ export class Session {
         selfInstallId: this.installId,
         now: Date.now()
       })
+
+      if (ownerIsOutdated) {
+        await this.leaveOutdatedRoom(accept.ownerPeerId)
+        throw new OutdatedRoomError()
+      }
       this.startBackgroundTimers()
 
       // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
@@ -592,9 +660,43 @@ export class Session {
         })
       }
     } catch (error) {
-      this.teardown()
+      // A recusa por versao ja saiu pelo caminho voluntario com espera.
+      if (!(error instanceof OutdatedRoomError)) this.teardown()
       throw error
     }
+  }
+
+  /**
+   * Feature 7.4 caso 2: sai da sala de um dono antigo com o LEAVE ENTREGUE.
+   * Espera o link do mesh com o dono abrir (ate 3 s); aberto, o teardown so
+   * roda depois do drain + folga. Sem link no prazo, manda o LEAVE mesmo assim
+   * e o dono remove o fantasma pelo heartbeat.
+   */
+  private async leaveOutdatedRoom(ownerPeerId: string): Promise<void> {
+    const deadline = Date.now() + OUTDATED_LEAVE_LINK_DEADLINE_MS
+    while (!this.mesh.isOpen(ownerPeerId) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, MESH_DRAIN_POLL_MS))
+    }
+    const linkOpen = this.mesh.isOpen(ownerPeerId)
+    console.warn(
+      `[room] dono da sala com versao antiga: saindo (link com o dono ${linkOpen ? 'aberto' : 'nao abriu'})`
+    )
+    // A promessa nasce ANTES do LEAVE, mas o drain so comeca numa microtask
+    // depois do `leaveRoom` sincrono, ou seja, com o LEAVE ja escrito no canal.
+    this.leaveDrain = linkOpen
+      ? Promise.resolve()
+          .then(() => this.mesh.drain(ownerPeerId, OUTDATED_LEAVE_DRAIN_MAX_MS))
+          .then(() => new Promise<void>((resolve) => setTimeout(resolve, LEAVE_DRAIN_SLACK_MS)))
+      : Promise.resolve()
+    const drain = this.leaveDrain
+    this.leaveRoom()
+    await drain
+    // O `.then(teardown)` do efeito destroySession foi encadeado antes deste
+    // await: a sessao ja esta desmontada aqui. Volta ao estado ocioso.
+    this.leaveDrain = null
+    this.outdatedExit = false
+    this.state = createInitialState()
+    this.notify()
   }
 
   leaveRoom(): void {
@@ -788,8 +890,8 @@ export class Session {
             return
           }
           if (result.message.type === 'JOIN_REJECT') {
-            const reason = result.message.payload.reason
-            finish(() => reject(new JoinRejectedError(reason)))
+            const { reason, nicknames } = result.message.payload
+            finish(() => reject(new JoinRejectedError(reason, nicknames ?? [])))
           }
         })
 
@@ -1006,7 +1108,8 @@ export class Session {
       members: this.state.members,
       banList: this.state.banList,
       now: Date.now(),
-      rejoinHashesOfRequest
+      rejoinHashesOfRequest,
+      outdatedMemberNicknames: outdatedMemberNicknames(this.state)
     })
 
     if ('reject' in decision) {
@@ -1191,10 +1294,12 @@ export class Session {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'playSound':
+          if (this.outdatedExit) break
           this.countEffect(`sound:${effect.sound}`)
           playSound(effect.sound)
           break
         case 'showToast':
+          if (this.outdatedExit) break
           this.countEffect(`toast:${effect.text}`)
           this.emitToast(effect.tone, effect.text)
           break
@@ -1227,7 +1332,10 @@ export class Session {
           this.mediaHooks.stopLocal(effect.reason)
           break
         case 'destroySession':
-          setTimeout(() => this.teardown(), 300)
+          // Saida com LEAVE que PRECISA chegar (7.4 caso 2): o teardown espera
+          // o drain do link em vez do prazo fixo.
+          if (this.leaveDrain !== null) void this.leaveDrain.then(() => this.teardown())
+          else setTimeout(() => this.teardown(), 300)
           break
       }
     }

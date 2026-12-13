@@ -1,5 +1,10 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { createEnvelope, PROTOCOL_VERSION, type RosterMember } from '@shared/protocol'
+import {
+  createEnvelope,
+  isJoinRejectPayload,
+  PROTOCOL_VERSION,
+  type RosterMember
+} from '@shared/protocol'
 import { admit, type AdmissionContext } from '@renderer/core/admission'
 import { createRejoinKey, hashRejoinKey } from '@renderer/services/rejoin-key'
 
@@ -382,5 +387,61 @@ describe('admission / reentrada do celular substitui o fantasma (7.2)', () => {
     expect(KEY).not.toBe(OTHER_KEY)
     expect(keyHash).toMatch(/^[A-Za-z0-9_-]{43}$/)
     expect(keyHash).not.toBe(KEY)
+  })
+})
+
+// --- mobile-viewer Feature 7.4 caso 1: dono novo recusa o celular ------------
+
+describe('admission / celular em sala com PC desatualizado (7.4 caso 1)', () => {
+  function request(clientKind?: string) {
+    return createEnvelope(
+      'JOIN_REQUEST',
+      {
+        nickname: 'Cel',
+        memberPeerId: 'cel',
+        installId: 'install-cel',
+        ...(clientKind !== undefined ? { clientKind } : {})
+      },
+      'cel',
+      1
+    )
+  }
+
+  it('celular + membro desatualizado conhecido -> outdated_member com apelidos, sem aceite', () => {
+    const decision = admit(request('mobile'), context({ outdatedMemberNicknames: ['Leo'] }))
+    expect(decision).toEqual({ reject: { reason: 'outdated_member', nicknames: ['Leo'] } })
+  })
+
+  it('lista vazia (membro desconhecido ou que anunciou clientKind) -> aceito', () => {
+    const decision = admit(request('mobile'), context({ outdatedMemberNicknames: [] }))
+    expect('accept' in decision).toBe(true)
+    expect('accept' in decision && decision.member.clientKind).toBe('mobile')
+  })
+
+  it('PC candidato (novo ou antigo) nunca recebe outdated_member', () => {
+    for (const kind of ['desktop', 'tablet', undefined]) {
+      const decision = admit(request(kind), context({ outdatedMemberNicknames: ['Leo'] }))
+      expect('accept' in decision).toBe(true)
+    }
+  })
+
+  it('apelidos limitados a 8 de ate 24 chars (cabem no validador do candidato)', () => {
+    const many = Array.from({ length: 10 }, (_, index) => `${'x'.repeat(30)}${index}`)
+    const decision = admit(request('mobile'), context({ outdatedMemberNicknames: many }))
+    if (!('reject' in decision)) throw new Error('esperava recusa')
+    expect(decision.reject.nicknames).toHaveLength(8)
+    expect(decision.reject.nicknames?.every((nickname) => nickname.length === 24)).toBe(true)
+    expect(isJoinRejectPayload(decision.reject)).toBe(true)
+  })
+
+  it('banido continua recebendo banned (banimento vem antes)', () => {
+    const decision = admit(
+      request('mobile'),
+      context({
+        outdatedMemberNicknames: ['Leo'],
+        banList: [{ installId: 'install-cel', nickname: 'Cel' }]
+      })
+    )
+    expect(decision).toEqual({ reject: { reason: 'banned' } })
   })
 })

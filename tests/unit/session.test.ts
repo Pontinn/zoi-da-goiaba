@@ -10,7 +10,8 @@ import {
 } from '@shared/config'
 import { createEnvelope, type JoinAcceptPayload } from '@shared/protocol'
 import { toPeerId } from '@renderer/core/room-code'
-import { Session } from '@renderer/services/session'
+import { createInitialState } from '@renderer/core/room-state'
+import { outdatedMemberNicknames, Session } from '@renderer/services/session'
 import { createRejoinKey, hashRejoinKey } from '@renderer/services/rejoin-key'
 
 const CODE = 'sala-teste'
@@ -408,6 +409,49 @@ describe('session / dial-back da admissao no lado do DONO', () => {
     const counts = session.debugEffectCounts()
     expect(counts['sound:left']).toBeUndefined()
     expect(counts['sound:entered']).toBe(2)
+    session.teardown()
+  })
+
+  it('dono novo recusa celular depois do QUALITY_UPDATE sem campo de um PC antigo (7.4)', async () => {
+    const { session } = await ownerSession()
+    const admitOver = (peer: string, payload: Record<string, unknown>): FakeConnection => {
+      const connection = new FakeConnection(peer, { memberPeerId: peer })
+      internals(session).handleDoorConnection(connection)
+      connection.open = true
+      connection.emit('open')
+      connection.emit('data', createEnvelope('JOIN_REQUEST', payload as never, peer, 0))
+      return connection
+    }
+    // PC v0.5.2: JOIN_REQUEST so com os 3 campos.
+    admitOver('velho', { nickname: 'Velho', memberPeerId: 'velho', installId: 'i-velho' })
+    // Antes do primeiro QUALITY_UPDATE dele: desconhecido, o celular entra.
+    const early = admitOver('cel-1', {
+      nickname: 'Cel',
+      memberPeerId: 'cel-1',
+      installId: 'i-cel-1',
+      clientKind: 'mobile'
+    })
+    expect(early.sent).toEqual([expect.objectContaining({ type: 'JOIN_ACCEPT' })])
+
+    session.dispatch({
+      kind: 'MESSAGE',
+      from: 'velho',
+      message: { type: 'QUALITY_UPDATE', payload: { level: 'good', rttMs: 5, inboundBitrateKbps: null } },
+      now: Date.now()
+    } as never)
+    const late = admitOver('cel-2', {
+      nickname: 'Cel 2',
+      memberPeerId: 'cel-2',
+      installId: 'i-cel-2',
+      clientKind: 'mobile'
+    })
+    expect(late.sent).toEqual([
+      expect.objectContaining({
+        type: 'JOIN_REJECT',
+        payload: { reason: 'outdated_member', nicknames: ['Velho'] }
+      })
+    ])
+    expect(session.getState().members.map((member) => member.peerId)).not.toContain('cel-2')
     session.teardown()
   })
 
@@ -882,5 +926,193 @@ describe('session / WATCHING_UPDATE atual ao par cujo link do mesh abriu (D20, 5
     const { sent, open } = activeSession('tx-a')
     open('estranho')
     expect(watchingSent(sent)).toEqual([])
+  })
+})
+
+// --- mobile-viewer Feature 7.4: regra de versao no celular -------------------
+
+describe('session / celular admitido por dono antigo sai com LEAVE entregue (7.4 caso 2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function leaves(connection: FakeConnection | undefined): number {
+    return (connection?.sent ?? []).filter(
+      (envelope) => (envelope as { type?: string }).type === 'LEAVE'
+    ).length
+  }
+
+  async function admittedByOldOwner() {
+    const harness = makeSession()
+    harness.session.setIdentity('Eu', 'i-me', 'mobile')
+    const teardown = vi.spyOn(harness.session, 'teardown')
+    const toasts: string[] = []
+    harness.session.onToast((toast) => toasts.push(toast.text))
+    const promise = harness.session.joinRoom(CODE)
+    const outcome = promise.then(
+      () => 'resolved',
+      (error: Error) => error.name
+    )
+    await vi.advanceTimersByTimeAsync(1)
+    const door = harness.doors[0]
+    if (!door) throw new Error('o door deveria ter sido discado')
+    door.open = true
+    door.emit('open')
+    // Dono v0.5.2: o `admit` antigo copia so os 5 campos; sem clientKind no proprio.
+    door.emit('data', createEnvelope('JOIN_ACCEPT', acceptPayload(), DOOR_ID, 0))
+    await vi.advanceTimersByTimeAsync(1)
+    return { ...harness, teardown, outcome, toasts }
+  }
+
+  it('ROOM_JOINED sem rota room; LEAVE so apos o link abrir; teardown so apos o drain', async () => {
+    const { session, members, teardown, outcome, toasts } = await admittedByOldOwner()
+    const owner = members.get('dono')
+    if (!owner) throw new Error('o mesh deveria discar o dono')
+    expect(session.getState().phase).toBe('active')
+
+    // Link com o dono ainda fechado: nada de LEAVE.
+    await vi.advanceTimersByTimeAsync(500)
+    expect(leaves(owner)).toBe(0)
+
+    // Link abre com o canal ainda ocupado: LEAVE escrito, teardown espera.
+    ;(owner as unknown as { bufferSize: number }).bufferSize = 3
+    owner.open = true
+    owner.emit('open')
+    // O dono antigo ainda fala com o celular: som/toast disso fica suprimido.
+    owner.emit(
+      'data',
+      createEnvelope(
+        'TX_START',
+        {
+          txId: 'tx-dono',
+          presetId: 'p1080_30',
+          hasAudio: false,
+          sourceKind: 'screen',
+          sourceLabel: 'Tela',
+          startedAt: 1
+        },
+        'dono',
+        0
+      )
+    )
+    await vi.advanceTimersByTimeAsync(100)
+    expect(leaves(owner)).toBe(1)
+    expect(teardown).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(400)
+    expect(teardown).not.toHaveBeenCalled()
+
+    // Canal esvaziou: drain resolve, folga, teardown e erro proprio.
+    ;(owner as unknown as { bufferSize: number }).bufferSize = 0
+    await vi.advanceTimersByTimeAsync(300)
+    expect(teardown).toHaveBeenCalledTimes(1)
+    expect(await outcome).toBe('OutdatedRoomError')
+    expect(session.getState().phase).toBe('idle')
+    // Nenhum som/toast da sala no celular durante a aparicao breve.
+    expect(toasts).toEqual([])
+    expect(
+      Object.keys(session.debugEffectCounts()).filter(
+        (key) => key.startsWith('sound:') || key.startsWith('toast:')
+      )
+    ).toEqual([])
+  })
+
+  it('link que nunca abre: LEAVE mesmo assim no prazo de 3 s e saida com o erro', async () => {
+    const { members, teardown, outcome } = await admittedByOldOwner()
+    await vi.advanceTimersByTimeAsync(2_900)
+    expect(teardown).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(await outcome).toBe('OutdatedRoomError')
+    expect(teardown).toHaveBeenCalledTimes(1)
+    // O LEAVE foi enfileirado no par (sem canal aberto nao sai no fio).
+    expect(leaves(members.get('dono'))).toBe(0)
+  })
+
+  it('PC admitido sem clientKind (dono antigo) segue entrando como hoje', async () => {
+    const { session, doors } = makeSession()
+    const promise = session.joinRoom(CODE)
+    await vi.advanceTimersByTimeAsync(1)
+    const door = doors[0]
+    if (!door) throw new Error('o door deveria ter sido discado')
+    door.open = true
+    door.emit('open')
+    door.emit('data', createEnvelope('JOIN_ACCEPT', acceptPayload(), DOOR_ID, 0))
+    await expect(promise).resolves.toBeUndefined()
+    expect(session.getState().phase).toBe('active')
+    session.teardown()
+  })
+
+  it('celular admitido por dono NOVO (proprio clientKind no roster) entra normalmente', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    const promise = session.joinRoom(CODE)
+    await vi.advanceTimersByTimeAsync(1)
+    const door = doors[0]
+    if (!door) throw new Error('o door deveria ter sido discado')
+    door.open = true
+    door.emit('open')
+    const accept = acceptPayload()
+    accept.members = accept.members.map((member) =>
+      member.peerId === SELF ? { ...member, clientKind: 'mobile' } : member
+    )
+    door.emit('data', createEnvelope('JOIN_ACCEPT', accept, DOOR_ID, 0))
+    await expect(promise).resolves.toBeUndefined()
+    session.teardown()
+  })
+
+  it('JOIN_REJECT outdated_member vira a mensagem com os apelidos (7.4 caso 1)', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    const promise = session.joinRoom(CODE)
+    const assertion = expect(promise).rejects.toThrowError(
+      'Alguem nesta sala esta com o Zoi antigo no PC (Leo, Bia). Peca para atualizar o app do PC.'
+    )
+    await vi.advanceTimersByTimeAsync(1)
+    const door = doors[0]
+    if (!door) throw new Error('o door deveria ter sido discado')
+    door.open = true
+    door.emit('open')
+    door.emit(
+      'data',
+      createEnvelope('JOIN_REJECT', { reason: 'outdated_member', nicknames: ['Leo', 'Bia'] }, DOOR_ID, 0)
+    )
+    await assertion
+  })
+})
+
+describe('session / regra positiva de membro desatualizado no dono (7.4 caso 1)', () => {
+  const base = {
+    ...createInitialState('dono', 'i-dono'),
+    phase: 'active' as const,
+    ownerPeerId: 'dono',
+    members: [
+      { peerId: 'dono', installId: 'i-dono', nickname: 'Dono', joinedAt: 1, isOwner: true },
+      { peerId: 'velho', installId: 'i-v', nickname: 'Velho', joinedAt: 2, isOwner: false },
+      { peerId: 'novo', installId: 'i-n', nickname: 'Novo', joinedAt: 3, isOwner: false },
+      { peerId: 'mudo', installId: 'i-m', nickname: 'Mudo', joinedAt: 4, isOwner: false },
+      {
+        peerId: 'campo',
+        installId: 'i-c',
+        nickname: 'Campo',
+        joinedAt: 5,
+        isOwner: false,
+        clientKind: 'desktop'
+      }
+    ]
+  }
+
+  it('so conta QUALITY_UPDATE recebido SEM o campo; desconhecido nunca recusa', () => {
+    expect(
+      outdatedMemberNicknames({
+        ...base,
+        // velho: QUALITY_UPDATE sem campo; novo: com 'desktop' (roster sem
+        // campo, admitido por dono antigo); mudo: nunca mandou; campo: roster.
+        clientKinds: { velho: null, novo: 'desktop', campo: null, dono: null }
+      })
+    ).toEqual(['Velho'])
+    expect(outdatedMemberNicknames({ ...base, clientKinds: {} })).toEqual([])
   })
 })

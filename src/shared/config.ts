@@ -292,3 +292,18 @@ export const MIN_WEBVIEW_MAJOR = 120
  */
 export const CLIENT_KIND_DESKTOP = 'desktop'
 export const CLIENT_KIND_MOBILE = 'mobile'
+
+/**
+ * Celular admitido por um DONO antigo (Feature 7.4 caso 2): prazo para o link
+ * do mesh com o dono abrir antes de mandar o LEAVE.
+ */
+export const OUTDATED_LEAVE_LINK_DEADLINE_MS = 3_000
+/** Prazo do `Mesh.drain` do LEAVE para o dono antigo. */
+export const OUTDATED_LEAVE_DRAIN_MAX_MS = 1_000
+/**
+ * Folga depois do `drain` antes do teardown: `bufferedAmount` 0 significa
+ * entregue ao SCTP, nao recebido pelo outro lado (hipotese, nao medida).
+ */
+export const LEAVE_DRAIN_SLACK_MS = 150
+/** Intervalo de checagem do `Mesh.drain` e da espera do link. */
+export const MESH_DRAIN_POLL_MS = 20
