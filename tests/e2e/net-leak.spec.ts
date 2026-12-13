@@ -38,6 +38,7 @@ import {
   snapshot,
   waitGhostFreeRoster,
   type NetSnapshot,
+  type OsSockets,
   type SettledSnapshot
 } from './helpers/net-probe'
 
@@ -77,6 +78,69 @@ function pick(value: NetSnapshot): Record<string, number> {
 /** Asserta (soft) que os buckets do criterio voltaram ao valor de referencia. */
 function expectSameAs(label: string, actual: NetSnapshot, reference: NetSnapshot): void {
   for (const key of CRITERION_KEYS) {
+    expect.soft(actual[key], `${label}: ${key}`).toBe(reference[key])
+  }
+}
+
+type UdpEndpoint = OsSockets['udp'][number]
+
+/** Porta do responder mDNS do Chromium, fora do criterio (como em `udp`). */
+const MDNS_PORT = 5353
+
+function udpKey(endpoint: UdpEndpoint): string {
+  return `${endpoint.OwningProcess}|${endpoint.LocalAddress}|${endpoint.LocalPort}`
+}
+
+/** Chaves pid|endereco|porta dos endpoints UDP do criterio (sem mDNS). */
+function udpKeys(endpoints: readonly UdpEndpoint[]): string[] {
+  return endpoints
+    .filter((endpoint) => endpoint.LocalPort !== MDNS_PORT)
+    .map(udpKey)
+    .sort()
+}
+
+function isWildcard(address: string): boolean {
+  return address === '0.0.0.0' || address === '::'
+}
+
+/**
+ * Endpoint UDP persistente da M4 (primeiro uso de WebRTC): o UNICO endpoint
+ * curinga (`0.0.0.0`/`::`, fora do mDNS) da base, identificado por pid + porta.
+ * Com zero ou mais de um curinga na base nao ha excecao (devolve null).
+ */
+function persistentWildcardKey(base: readonly UdpEndpoint[]): string | null {
+  const wildcards = base.filter(
+    (endpoint) => endpoint.LocalPort !== MDNS_PORT && isWildcard(endpoint.LocalAddress)
+  )
+  const only = wildcards.length === 1 ? wildcards[0] : undefined
+  return only ? udpKey(only) : null
+}
+
+/**
+ * Comparacao por CONJUNTO dos endpoints UDP (decisao do orquestrador, regra
+ * da M5 no SPIKE-RESULTS): (1) nenhum endpoint no fim que nao existia na base;
+ * (2) o unico que pode faltar no fim e o curinga persistente da base, porque o
+ * controle M5 mostrou que ele some sozinho sem churn. Qualquer outra
+ * diferenca falha.
+ */
+function expectSameUdpSet(
+  label: string,
+  base: readonly UdpEndpoint[],
+  end: readonly UdpEndpoint[]
+): void {
+  const baseKeys = new Set(udpKeys(base))
+  const endKeys = new Set(udpKeys(end))
+  const allowedMissing = persistentWildcardKey(base)
+  const added = [...endKeys].filter((key) => !baseKeys.has(key))
+  const missing = [...baseKeys].filter((key) => !endKeys.has(key) && key !== allowedMissing)
+  expect.soft(added, `${label}: udp novo no fim`).toEqual([])
+  expect.soft(missing, `${label}: udp sumido no fim`).toEqual([])
+}
+
+/** Igualdade estrita dos buckets do criterio, exceto `udp` (comparado por conjunto). */
+function expectSameExceptUdp(label: string, actual: NetSnapshot, reference: NetSnapshot): void {
+  for (const key of CRITERION_KEYS) {
+    if (key === 'udp') continue
     expect.soft(actual[key], `${label}: ${key}`).toBe(reference[key])
   }
 }
@@ -359,6 +423,12 @@ test.describe('sonda de portas (D19)', () => {
     const ownerBase = await settledSnapshot(owner)
     const memberBase = await settledSnapshot(member)
     logPoint('d20', 'B-base', probedBase)
+    logPoint('d20', 'C-base', ownerBase)
+    logPoint('d20', 'A-base', memberBase)
+    const baseUdp = {
+      C: (await osSockets(ownerBase.pids)).udp,
+      A: (await osSockets(memberBase.pids)).udp
+    }
 
     const joins: unknown[] = []
     const d19: Array<{ join: number; probed: SettledSnapshot }> = []
@@ -490,12 +560,109 @@ test.describe('sonda de portas (D19)', () => {
     await waitGhostFreeRoster([owner, member], 2)
     const ownerEnd = await settledSnapshot(owner)
     const memberEnd = await settledSnapshot(member)
-    writeSeries('d20-joins-end', { ownerEnd, memberEnd })
+    logPoint('d20', 'C-fim', ownerEnd)
+    logPoint('d20', 'A-fim', memberEnd)
+    const endUdp = {
+      C: (await osSockets(ownerEnd.pids)).udp,
+      A: (await osSockets(memberEnd.pids)).udp
+    }
+    writeSeries('d20-joins-end', { ownerEnd, memberEnd, baseUdp, endUdp })
     console.log(`[net-probe] d20 paradas=${stalls} em ${D20_JOINS} entradas`)
     if (!D20_MEASURE) {
-      expectSameAs('d20 C no fim', ownerEnd, ownerBase)
-      expectSameAs('d20 A no fim', memberEnd, memberBase)
+      // A e C ficam na sala: udp por conjunto de endpoints (regra da M5),
+      // os demais buckets com igualdade estrita.
+      expectSameExceptUdp('d20 C no fim', ownerEnd, ownerBase)
+      expectSameExceptUdp('d20 A no fim', memberEnd, memberBase)
+      expectSameUdpSet('d20 C no fim', baseUdp.C, endUdp.C)
+      expectSameUdpSet('d20 A no fim', baseUdp.A, endUdp.A)
     }
+  })
+
+  // M5 (controle da regra do fim de A/C no D20): mesma sala de 3 instancias e
+  // mesmo preparo do D20 ate a base, depois NENHUMA entrada/saida. Observa se o
+  // endpoint curinga persistente de A e de C some sozinho. Medicao; so roda com
+  // `ZOI_E2E_M5=1`.
+  test('M5 controle: sala parada, o curinga persistente de A/C some sozinho?', async () => {
+    test.skip(process.env['ZOI_E2E_M5'] !== '1', 'controle M5: so com ZOI_E2E_M5=1')
+    const capMs = Number(process.env['ZOI_E2E_M5_CAP_MS'] ?? '420000') || 420_000
+    test.setTimeout(capMs + 5 * 60_000)
+    const code = uniqueRoomCode('leak-m5')
+    const owner = await open('C', OWNER)
+    const member = await open('A', SECOND_TX)
+    const probed = await open('B', PROBED)
+
+    await createRoom(owner, code)
+    await joinRoom(member, code)
+    await expectRoster(owner, [OWNER, SECOND_TX])
+    await startTransmission(owner)
+    await startTransmission(member)
+    // Mesmo warmUp do D20 (antes da base).
+    await joinRoom(probed, code)
+    await expectRoster(probed, [OWNER, SECOND_TX, PROBED])
+    for (const nick of [SECOND_TX, OWNER]) {
+      await expect(probed.page.getByTestId('stream-thumb').filter({ hasText: nick })).toHaveCount(
+        1,
+        { timeout: TIMEOUTS.media }
+      )
+    }
+    await leaveRoom(probed)
+    await waitGhostFreeRoster([owner, member], 2)
+
+    const ownerBase = await settledSnapshot(owner)
+    const memberBase = await settledSnapshot(member)
+    const base = {
+      C: (await osSockets(ownerBase.pids)).udp,
+      A: (await osSockets(memberBase.pids)).udp
+    }
+    const wildcard = { C: persistentWildcardKey(base.C), A: persistentWildcardKey(base.A) }
+    const startedAt = Date.now()
+    const timeline: Array<Record<string, unknown>> = []
+    const goneAt: Record<'A' | 'C', number | null> = { A: null, C: null }
+    const record = (): void =>
+      writeSeries('m5-control', { capMs, ownerBase, memberBase, base, wildcard, goneAt, timeline })
+    record()
+
+    while (Date.now() - startedAt < capMs) {
+      await new Promise((resolve) => setTimeout(resolve, 15_000))
+      const now = {
+        C: (await osSockets(ownerBase.pids)).udp,
+        A: (await osSockets(memberBase.pids)).udp
+      }
+      const point: Record<string, unknown> = { atMs: Date.now() - startedAt }
+      for (const label of ['A', 'C'] as const) {
+        const baseKeys = new Set(udpKeys(base[label]))
+        const keys = new Set(udpKeys(now[label]))
+        point[label] = {
+          udp: keys.size,
+          added: [...keys].filter((key) => !baseKeys.has(key)),
+          missing: [...baseKeys].filter((key) => !keys.has(key))
+        }
+        const key = wildcard[label]
+        if (key !== null && goneAt[label] === null && !keys.has(key)) {
+          goneAt[label] = Date.now() - startedAt
+        }
+      }
+      timeline.push(point)
+      record()
+      console.log(`[net-probe] m5 ${JSON.stringify(point)}`)
+      if (goneAt.A !== null && goneAt.C !== null) break
+    }
+    const ownerEnd = await snapshot(owner)
+    const memberEnd = await snapshot(member)
+    writeSeries('m5-control', {
+      capMs,
+      ownerBase,
+      memberBase,
+      base,
+      wildcard,
+      goneAt,
+      timeline,
+      ownerEnd,
+      memberEnd
+    })
+    console.log(
+      `[net-probe] m5 curinga=${JSON.stringify(wildcard)} sumiu=${JSON.stringify(goneAt)}`
+    )
   })
 
   test('churn: membros entram, saem e caem na mesma sala sem acumular', async () => {

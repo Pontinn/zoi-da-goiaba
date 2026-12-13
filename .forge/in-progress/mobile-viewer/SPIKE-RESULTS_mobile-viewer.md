@@ -238,3 +238,24 @@ Paradas classificadas pela regra escrita do passo 8 (trilha do transmissor que f
 - Nenhuma parada X1, X2 ou X3.
 
 Decisao pela regra do passo 8: so (H) -> hipotese CONFIRMADA; seguir para 5.1c e 5.1d. Dumps: `test-results/net-probe/d20-stall-17.json`, `d20-stall-24.json`, `d20-stall-37.json` e `d20-joins.json` (gitignored).
+
+### M5 - controle do endpoint curinga persistente de A/C (sala parada, sessao 5)
+
+Motivo: no D20 (series da 5.1c e a serie de medicao da 5.1b, sem a 5.1c) A e C terminaram com udp 13 -> 12; o endpoint que some e, nos dois, o UDP solitario `0.0.0.0:<porta>`; os outros 12 (3 PCs x 4 interfaces) sao identicos na base e no fim. Decisao do orquestrador: o "igual a base" de quem fica na sala vira comparacao por CONJUNTO de endpoints UDP (pid + endereco local + porta, sem a 5353), com duas regras: (1) nenhum endpoint no fim que nao existia na base; (2) o UNICO que pode faltar no fim e o curinga persistente da base (identificado na base por pid + porta, o unico `0.0.0.0`/`::` fora do mDNS), e so se um controle sem churn mostrar que ele some sozinho. rtcAlive / wsAlive / tcpOther continuam com igualdade estrita.
+
+Regra escrita do controle: controle mostra o curinga sumindo SEM churn -> a regra (2) vale e fica documentada aqui; controle NAO mostra -> o -1 fica inexplicado, a 5.1c continua `[!]` com as listas de endpoints e volta ao orquestrador.
+
+Controle (`net-leak.spec.ts`, teste `M5 controle`, so com `ZOI_E2E_M5=1`; teto `ZOI_E2E_M5_CAP_MS`, padrao 7 min, leitura a cada 15 s): mesmo preparo do D20 ate a base (C dono transmitindo, A membro transmitindo, warmUp de B: entra, ve as 2 miniaturas, sai; `waitGhostFreeRoster`), base de A e C com `settledSnapshot` + `osSockets`, depois NENHUMA entrada ou saida. Execucao de 2026-12-13 (sessao 5), `--retries=0`, verde em 45 s:
+
+- Base (udp / tcpOther / rtcAlive / wsAlive): A 13/0/3/1, C 13/0/3/2. Curinga da base: A `0.0.0.0:56216` (pid 27472), C `0.0.0.0:50588` (pid 11644), um so em cada; os outros 12 de cada um sao 3 PCs x 4 interfaces.
+- Primeira leitura, 16,5 s depois da base, sala parada: o curinga ja tinha sumido em A e em C (udp 12 nos dois), nenhum endpoint novo (`added` vazio), nenhum outro faltando. Fim: A 12/0/3/1, C 12/0/3/2.
+- Resultado: o curinga some SOZINHO, sem churn, poucos segundos depois da base. Regra (2) VALE. O D20 passa a usar `expectSameUdpSet` (conjunto) + `expectSameExceptUdp` (estrito nos demais) para A e C no fim. Leitura (HIPOTESE, nao comprovada): a base de A/C e tirada logo apos o warmUp e ainda pega o endpoint efemero de primeiro uso antes de ele fechar; isso nao muda o criterio de B (base 1/0/0/0, B fica na Home onde o curinga persiste, M4). Serie: `test-results/net-probe/m5-control.json` (gitignored).
+
+### D20 - AC-B14 com a 5.1c (sem modo medicao, `--retries=0`, regra da M5 no fim de A/C)
+
+| Serie | Entradas | Paradas | Pior latencia | `sound:transmitting` em B | som/toast repetido A/C | raceSwitches / resentOnSwitch / duplicatesDropped / overflow (A+B+C) | Voltas com troca E reenvio | D19 de B (base; 10/20/30/40) | A no fim (udp/tcpOther/rtc/ws) | C no fim | Conjunto UDP A/C |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 40/40 | 0 | 290 ms | 2 em todas | 0 | 108 / 147 / 137 / 0 | 36 | 1/0/0/0; todas 1/0/0/0 | 13/0/3/1 -> 12/0/3/1 | 13/0/3/2 -> 12/0/3/2 | novos: 0; faltando: so o curinga da base (A `0.0.0.0:60976`, C `0.0.0.0:58539`) |
+| 2 | 40/40 | 0 | 3891 ms | 2 em todas | 0 | 91 / 131 / 120 / 0 | 34 | 1/0/0/0; todas 1/0/0/0 | 13/0/3/1 -> 12/0/3/1 | 13/0/3/2 -> 12/0/3/2 | novos: 0; faltando: so o curinga da base (A `0.0.0.0:49372`, C `0.0.0.0:54732`) |
+
+As duas series verdes (3,0 e 3,2 min), mecanismo exercitado nas duas. Nada aqui e declarado causa do sintoma de campo alem do medido.

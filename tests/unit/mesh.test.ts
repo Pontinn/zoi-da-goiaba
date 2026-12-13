@@ -4,7 +4,11 @@
 // desempate lexicografico so entra quando as DUAS abrem dentro da janela de
 // corrida, para que os dois lados escolham a mesma conexao.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS } from '@shared/config'
+import {
+  MESH_CLOSE_FLUSH_GRACE_MS,
+  MESH_RACE_GRACE_MS,
+  MESH_RACE_RESEND_MAX
+} from '@shared/config'
 import { createEnvelope } from '@shared/protocol'
 import type { DataConnection } from 'peerjs'
 import { Mesh, type MeshDirection } from '@renderer/services/mesh'
@@ -523,7 +527,7 @@ describe('mesh / D20 mensagem escrita no link que perde o desempate', () => {
     return { c, b, cOut, cIn, bOut, bIn, l1, l2 }
   }
 
-  it('caracterizacao: o TX_START escrito no link que perde se perde (comportamento atual)', () => {
+  it('u1: o TX_START escrito no link que perde chega EXATAMENTE uma vez pelo link novo', () => {
     const { c, b, cOut, cIn, bOut, bIn, l1, l2 } = race()
     cOut.fire()
     bIn.fire()
@@ -533,8 +537,11 @@ describe('mesh / D20 mensagem escrita no link que perde o desempate', () => {
     l1.pump()
     l2.pump()
 
-    expect(b.messages.filter((message) => message.type === 'TX_START')).toHaveLength(0)
+    // Antes da 5.1c (caracterizacao da 5.1b) B recebia 0: a copia em transito
+    // no link perdedor se perde (`lost === 1`) e agora o reenvio cobre.
+    expect(b.messages.filter((message) => message.type === 'TX_START')).toHaveLength(1)
     expect(l1.lost()).toBe(1)
+    expect(c.mesh.stats().resentOnSwitch).toBe(1)
     expect(cOut.closed && bIn.closed).toBe(true)
     expect(cIn.closed || bOut.closed).toBe(false)
     expect(c.mesh.isOpen('bbb') && b.mesh.isOpen('ccc')).toBe(true)
@@ -565,5 +572,232 @@ describe('mesh / D20 mensagem escrita no link que perde o desempate', () => {
 
     expect(b.messages.filter((message) => message.type === 'TX_START')).toHaveLength(1)
     expect(l1.lost()).toBe(0)
+  })
+})
+
+describe('mesh / D20 reenvio da corrida e dedup por seq (5.1c)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const txStart = {
+    type: 'TX_START',
+    payload: {
+      txId: 'tx-c',
+      presetId: 'p720_30',
+      hasAudio: false,
+      sourceKind: 'screen',
+      sourceLabel: 'Tela 1',
+      startedAt: 1_000
+    }
+  } as const
+  const txStop = { type: 'TX_STOP', payload: { txId: 'tx-c', reason: 'manual' } } as const
+  const ping = { type: 'PING', payload: { seq: 1 } } as const
+
+  function race() {
+    const c = makeMesh('ccc')
+    const b = makeMesh('bbb')
+    const cOut = new FakeConnection('bbb', 'C.out')
+    const cIn = new FakeConnection('bbb', 'C.in')
+    const bOut = new FakeConnection('ccc', 'B.out')
+    const bIn = new FakeConnection('ccc', 'B.in')
+    const l1 = pairLink(cOut, bIn)
+    const l2 = pairLink(bOut, cIn)
+    c.attach(cOut, 'outgoing')
+    c.attach(cIn, 'incoming')
+    b.attach(bOut, 'outgoing')
+    b.attach(bIn, 'incoming')
+    return { c, b, cOut, cIn, bOut, bIn, l1, l2 }
+  }
+
+  const types = (harness: Harness): string[] => harness.messages.map((message) => message.type)
+
+  it('u2: copia do link antigo entregue E reenvio no novo -> B ve 1, duplicatesDropped 1', () => {
+    const { c, b, cOut, cIn, bOut, bIn, l1, l2 } = race()
+    cOut.fire()
+    bIn.fire()
+    c.mesh.send('bbb', txStart as never)
+    l1.pump()
+    cIn.fire()
+    bOut.fire()
+    l2.pump()
+
+    expect(types(b).filter((type) => type === 'TX_START')).toHaveLength(1)
+    expect(b.mesh.stats().duplicatesDropped).toBe(1)
+  })
+
+  it('u3: reenvio chega antes e a copia velha depois -> sem fantasma', () => {
+    const { c, b, cOut, cIn, bIn, bOut } = race()
+    // B ainda nao fechou L1: a copia velha fica em transito ate o fim.
+    const delayed: unknown[] = []
+    cOut.send = (payload: unknown): void => {
+      cOut.sent.push(payload)
+      delayed.push(payload)
+    }
+    cIn.send = (payload: unknown): void => {
+      cIn.sent.push(payload)
+      bOut.emit('data', payload)
+    }
+    cOut.fire()
+    bIn.fire()
+    c.mesh.send('bbb', txStart as never)
+    c.mesh.send('bbb', txStop as never)
+    cIn.fire()
+    for (const payload of delayed) bIn.emit('data', payload)
+
+    expect(types(b)).toEqual(['TX_START', 'TX_STOP'])
+    expect(b.mesh.stats().duplicatesDropped).toBe(2)
+  })
+
+  it('u4: sobrevivente: ativo fechado pelo outro lado com a candidata aberta -> reenvio nela', () => {
+    const harness = makeMesh('ccc')
+    const out = new FakeConnection('bbb', 'out')
+    const inc = new FakeConnection('bbb', 'in')
+    harness.attach(out, 'outgoing')
+    harness.attach(inc, 'incoming')
+    out.fire()
+    harness.mesh.send('bbb', txStart as never)
+    // O desempate sempre descarta uma das duas quando ambas abrem; o ramo do
+    // sobrevivente (`handleLinkDown`) e defensivo, entao a candidata e marcada
+    // aberta por dentro, sem passar pelo desempate.
+    const entries = (harness.mesh as unknown as { entries: Map<string, { links: { open: boolean }[] }> })
+      .entries
+    const candidate = entries.get('bbb')?.links[1]
+    if (candidate) candidate.open = true
+    inc.open = true
+    out.close()
+    expect(inc.sent.map((envelope) => (envelope as { type: string }).type)).toEqual(['TX_START'])
+    expect(harness.mesh.stats().resentOnSwitch).toBe(1)
+    expect(harness.mesh.stats().pendingRaceLog).toBe(0)
+    expect(harness.closes).toEqual([])
+  })
+
+  it('u5: queda logica: quando a candidata abre, reenvio do raceLog e depois a fila, na ordem', () => {
+    const harness = makeMesh('ccc')
+    const out = new FakeConnection('bbb', 'out')
+    const inc = new FakeConnection('bbb', 'in')
+    harness.attach(out, 'outgoing')
+    harness.attach(inc, 'incoming')
+    out.fire()
+    harness.mesh.send('bbb', txStart as never)
+    out.close()
+    expect(harness.closes).toEqual(['bbb'])
+    harness.mesh.send('bbb', txStop as never)
+    inc.fire()
+    expect(inc.sent.map((envelope) => (envelope as { type: string }).type)).toEqual([
+      'TX_START',
+      'TX_STOP'
+    ])
+    const seqs = inc.sent.map((envelope) => (envelope as { seq: number }).seq)
+    expect(seqs[0]).toBeLessThan(seqs[1] ?? 0)
+  })
+
+  it('u6: resolvido (fim da janela ou perdedor caiu) -> pendingRaceLog 0', () => {
+    const harness = makeMesh('ccc')
+    const out = new FakeConnection('bbb', 'out')
+    const inc = new FakeConnection('bbb', 'in')
+    harness.attach(out, 'outgoing')
+    harness.attach(inc, 'incoming')
+    out.fire()
+    harness.mesh.send('bbb', txStart as never)
+    expect(harness.mesh.stats().pendingRaceLog).toBe(1)
+    vi.advanceTimersByTime(MESH_RACE_GRACE_MS + 10)
+    expect(harness.mesh.stats().pendingRaceLog).toBe(0)
+
+    const other = makeMesh('ccc')
+    const out2 = new FakeConnection('ddd', 'out')
+    const inc2 = new FakeConnection('ddd', 'in')
+    other.attach(out2, 'outgoing')
+    other.attach(inc2, 'incoming')
+    out2.fire()
+    other.mesh.send('ddd', txStart as never)
+    inc2.close()
+    expect(other.mesh.stats().pendingRaceLog).toBe(0)
+  })
+
+  it('u7: tipos efemeros nunca sao reenviados', () => {
+    const { c, cOut, cIn } = race()
+    cOut.fire()
+    c.mesh.send('bbb', ping as never)
+    c.mesh.send('bbb', { type: 'CURSOR_END', payload: { txId: 'tx-c' } } as never)
+    expect(c.mesh.stats().pendingRaceLog).toBe(0)
+    cIn.fire()
+    expect(cIn.sent).toEqual([])
+    expect(c.mesh.stats().resentOnSwitch).toBe(0)
+  })
+
+  it('u8: envelope sem seq (cliente antigo) e entregue sempre, inclusive repetido', () => {
+    const harness = makeMesh('bbb')
+    const conn = new FakeConnection('ccc', 'in')
+    harness.attach(conn, 'incoming')
+    conn.fire()
+    const old = createEnvelope('TX_STOP', { txId: 'x', reason: 'manual' }, 'ccc', 1)
+    conn.emit('data', old)
+    conn.emit('data', old)
+    expect(types(harness)).toEqual(['TX_STOP', 'TX_STOP'])
+    expect(harness.mesh.stats().duplicatesDropped).toBe(0)
+  })
+
+  it('u9: seq invalido e tratado como ausente', () => {
+    const harness = makeMesh('bbb')
+    const conn = new FakeConnection('ccc', 'in')
+    harness.attach(conn, 'incoming')
+    conn.fire()
+    conn.emit('data', createEnvelope('TX_STOP', { txId: 'x', reason: 'manual' }, 'ccc', 1, 5))
+    for (const seq of ['1', 0, -3, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      conn.emit('data', { ...createEnvelope('TX_STOP', { txId: 'x', reason: 'manual' }, 'ccc', 1), seq })
+    }
+    expect(types(harness)).toHaveLength(6)
+    expect(harness.mesh.stats().duplicatesDropped).toBe(0)
+  })
+
+  it('u10: estouro do MESH_RACE_RESEND_MAX guarda os primeiros, conta e avisa uma vez', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const { c, cOut, cIn } = race()
+    cOut.fire()
+    c.mesh.send('bbb', { type: 'HELLO', payload: { nickname: 'C' } } as never)
+    for (let i = 0; i < MESH_RACE_RESEND_MAX + 4; i++) c.mesh.send('bbb', txStop as never)
+    expect(c.mesh.stats().pendingRaceLog).toBe(MESH_RACE_RESEND_MAX)
+    expect(c.mesh.stats().raceLogOverflow).toBe(5)
+    expect(warn).toHaveBeenCalledTimes(1)
+    cIn.fire()
+    expect(cIn.sent).toHaveLength(MESH_RACE_RESEND_MAX)
+    expect((cIn.sent[0] as { type: string }).type).toBe('HELLO')
+    warn.mockRestore()
+  })
+
+  it('u11: D19: na troca o perdedor fecha na hora, sem conexao nova, entrada com 1 link', () => {
+    const { c, cOut, cIn, bIn } = race()
+    cOut.fire()
+    bIn.fire()
+    c.mesh.send('bbb', txStart as never)
+    cIn.fire()
+    expect(cOut.closed).toBe(true)
+    expect(cIn.closed).toBe(false)
+    expect(c.mesh.isOpen('bbb')).toBe(true)
+    expect(c.mesh.stats().pendingRaceLog).toBe(0)
+    // So as 4 pontas do roteiro existem: o mesh nunca cria conexao.
+    expect(c.mesh.knownPeerIds).toEqual(['bbb'])
+  })
+
+  it('u12: seq crescente entre send, broadcast e sendMany; compartilhado no broadcast', () => {
+    const harness = makeMesh('self')
+    const a = new FakeConnection('a', 'out')
+    const b = new FakeConnection('b', 'out')
+    harness.attach(a, 'outgoing')
+    harness.attach(b, 'outgoing')
+    a.fire()
+    b.fire()
+    harness.mesh.send('a', txStop as never)
+    harness.mesh.broadcast(txStop as never)
+    harness.mesh.sendMany(['a', 'b'], txStop as never)
+    const seqA = a.sent.map((envelope) => (envelope as { seq: number }).seq)
+    expect(seqA).toEqual([1, 2, 3])
+    expect(a.sent[1]).toBe(b.sent[0])
+    expect(a.sent[2]).toBe(b.sent[1])
   })
 })

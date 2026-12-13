@@ -30,6 +30,12 @@ export interface Envelope<T = unknown> {
   /** epoch ms do remetente, informativo. */
   ts: number
   payload: T
+  /**
+   * D20: sequencia do remetente no mesh (inteiro > 0, crescente, contador da
+   * instancia). Opcional: cliente antigo nao manda e ignora. O receptor descarta
+   * `seq` menor ou igual ao ultimo aceito daquele par (copia do reenvio).
+   */
+  seq?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +507,7 @@ export type EnvelopeRejectReason =
   | 'from_mismatch'
 
 export type EnvelopeValidation =
-  | { ok: true; message: ProtocolMessage; from: string; ts: number }
+  | { ok: true; message: ProtocolMessage; from: string; ts: number; seq: number | null }
   | { ok: false; reason: EnvelopeRejectReason }
 
 /**
@@ -523,11 +529,17 @@ export function validateEnvelope(raw: unknown, expectedFrom: string): EnvelopeVa
   const payload: unknown = raw['payload']
   if (!guard(payload)) return { ok: false, reason: 'invalid_payload' }
 
+  // D20: `seq` invalido vale como ausente; nunca rejeita o envelope.
+  const rawSeq = raw['seq']
+  const seq =
+    typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : null
+
   return {
     ok: true,
     message: { type, payload } as ProtocolMessage,
     from: raw['from'],
-    ts: raw['ts']
+    ts: raw['ts'],
+    seq
   }
 }
 
@@ -536,7 +548,10 @@ export function createEnvelope<K extends MessageType>(
   type: K,
   payload: PayloadByType[K],
   from: string,
-  now: number
+  now: number,
+  seq?: number
 ): Envelope<PayloadByType[K]> {
-  return { v: PROTOCOL_VERSION, type, from, ts: now, payload }
+  return seq === undefined
+    ? { v: PROTOCOL_VERSION, type, from, ts: now, payload }
+    : { v: PROTOCOL_VERSION, type, from, ts: now, payload, seq }
 }

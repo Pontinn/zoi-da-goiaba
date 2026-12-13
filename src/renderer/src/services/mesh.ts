@@ -9,7 +9,12 @@
 // attach (regra antiga) fazia o app insistir justamente na direcao quebrada. A
 // regra agora e "primeira que ABRIR vence": as duas ficam vivas ate uma abrir.
 import type { DataConnection } from 'peerjs'
-import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS, MESH_RACE_TRACE_MAX } from '@shared/config'
+import {
+  MESH_CLOSE_FLUSH_GRACE_MS,
+  MESH_RACE_GRACE_MS,
+  MESH_RACE_RESEND_MAX,
+  MESH_RACE_TRACE_MAX
+} from '@shared/config'
 import {
   createEnvelope,
   validateEnvelope,
@@ -30,6 +35,9 @@ export interface MeshCallbacks {
 }
 
 export type MeshDirection = 'outgoing' | 'incoming'
+
+/** Tipos de transporte/efemeros: nunca guardados para reenvio na corrida (D20). */
+const EPHEMERAL_TYPES: ReadonlySet<string> = new Set(['PING', 'PONG', 'CURSOR_MOVE', 'CURSOR_END'])
 
 /** Contadores da corrida de direcao (D20), expostos em `__zoiDebug.meshStats`. */
 export interface MeshStats {
@@ -68,6 +76,14 @@ interface MeshEntry {
   announced: boolean
   /** Fim da janela de corrida (fecha as perdedoras). */
   raceTimer: ReturnType<typeof setTimeout> | null
+  /**
+   * D20: mensagens de estado escritas enquanto o par tinha 2+ links. Se o link
+   * ativo trocar, sao reenviadas no novo (o perdedor fecha sem flush).
+   */
+  raceLog: unknown[]
+  raceLogOverflowed: boolean
+  /** D20: ultimo `seq` aceito deste par (dedup do reenvio); null = nenhum. */
+  lastSeqIn: number | null
 }
 
 export class Mesh {
@@ -75,6 +91,8 @@ export class Mesh {
   /** Fechamentos locais agendados depois do `flush` (C2), por conexao. */
   private readonly hardCloseTimers = new Map<DataConnection, ReturnType<typeof setTimeout>>()
   private selfPeerId = ''
+  /** D20: sequencia de saida; nunca reinicia (nem no `closeAll`). */
+  private nextSeq = 1
   private readonly counters: MeshStats = {
     raceSwitches: 0,
     resentOnSwitch: 0,
@@ -113,7 +131,9 @@ export class Mesh {
 
   /** Copia dos contadores da corrida de direcao (D20). */
   stats(): MeshStats {
-    return { ...this.counters }
+    let pendingRaceLog = 0
+    for (const entry of this.entries.values()) pendingRaceLog += entry.raceLog.length
+    return { ...this.counters, pendingRaceLog }
   }
 
   /** Copia da trilha curta da corrida de direcao (D20). */
@@ -157,7 +177,16 @@ export class Mesh {
     let entry = this.entries.get(peerId)
 
     if (!entry) {
-      entry = { links: [], active: null, queue: [], announced: false, raceTimer: null }
+      entry = {
+        links: [],
+        active: null,
+        queue: [],
+        announced: false,
+        raceTimer: null,
+        raceLog: [],
+        raceLogOverflowed: false,
+        lastSeqIn: null
+      }
       this.entries.set(peerId, entry)
     }
 
@@ -191,6 +220,15 @@ export class Mesh {
         return
       }
       const current = this.entries.get(peerId)
+      if (current && result.seq !== null) {
+        // D20: copia do link perdedor e reenvio no novo podem chegar os dois.
+        if (current.lastSeqIn !== null && result.seq <= current.lastSeqIn) {
+          this.counters.duplicatesDropped += 1
+          this.record(peerId, 'recv', link.direction, `dup ${result.message.type}`)
+          return
+        }
+        current.lastSeqIn = result.seq
+      }
       if (current && this.inRace(current, link)) {
         this.record(peerId, 'recv', link.direction, result.message.type)
       }
@@ -243,15 +281,20 @@ export class Mesh {
 
   /** Torna `link` o canal ativo do par e escoa a fila acumulada. */
   private promote(peerId: string, entry: MeshEntry, link: MeshLink): void {
+    // D20: o que foi escrito no link anterior durante a corrida sai de novo,
+    // ANTES da fila (ordem de criacao); o receptor deduplica por `seq`.
+    const resend = entry.raceLog.splice(0)
     entry.active = link
     const flushed = entry.queue.splice(0)
-    this.record(peerId, 'promote', link.direction, flushed.map((p) => this.typeOf(p)).join(','))
-    for (const payload of flushed) {
-      if (this.inRace(entry, link)) {
-        this.record(peerId, 'write', link.direction, this.typeOf(payload))
-      }
-      this.write(link, payload)
-    }
+    this.record(
+      peerId,
+      'promote',
+      link.direction,
+      [...resend, ...flushed].map((envelope) => this.typeOf(envelope)).join(',')
+    )
+    for (const envelope of resend) this.writeActive(entry, link, envelope)
+    this.counters.resentOnSwitch += resend.length
+    for (const envelope of flushed) this.writeActive(entry, link, envelope)
     if (entry.announced) return
     entry.announced = true
     this.callbacks.onOpen(peerId)
@@ -269,6 +312,7 @@ export class Mesh {
       for (const link of [...entry.links]) {
         if (link !== entry.active) this.discard(entry, link)
       }
+      this.settle(entry)
     }, MESH_RACE_GRACE_MS)
   }
 
@@ -279,6 +323,15 @@ export class Mesh {
     entry.links = entry.links.filter((current) => current !== link)
     link.disposeIce()
     link.connection.close()
+    this.settle(entry)
+  }
+
+  /** D20: sobrou so o link ativo, a corrida acabou e nada mais precisa de reenvio. */
+  private settle(entry: MeshEntry): void {
+    if (entry.links.length === 1 && entry.active === entry.links[0]) {
+      entry.raceLog = []
+      entry.raceLogOverflowed = false
+    }
   }
 
   /** Uma das conexoes candidatas caiu. */
@@ -298,6 +351,7 @@ export class Mesh {
       const survivor = entry.links.find((current) => current.open)
       if (survivor) {
         this.promote(peerId, entry, survivor)
+        this.settle(entry)
         return
       }
       // Caiu o canal em uso e nao ha substituto pronto: o par CAIU, mesmo que
@@ -306,6 +360,7 @@ export class Mesh {
       logicalDown = true
     } else if (entry.active !== null) {
       // Perdedora caindo nao derruba o par (semantica do guard antigo).
+      this.settle(entry)
       return
     }
 
@@ -326,6 +381,8 @@ export class Mesh {
       entry.raceTimer = null
     }
     entry.active = null
+    entry.raceLog = []
+    entry.queue = []
     for (const link of entry.links.splice(0)) link.disposeIce()
   }
 
@@ -338,36 +395,56 @@ export class Mesh {
     }
   }
 
+  /**
+   * Escreve no link ativo; durante a corrida (2+ links) guarda as mensagens de
+   * estado no `raceLog` para reenvio se o ativo trocar (D20).
+   */
+  private writeActive(entry: MeshEntry, link: MeshLink, envelope: unknown): void {
+    const type = this.typeOf(envelope)
+    if (this.inRace(entry, link)) this.record(link.connection.peer, 'write', link.direction, type)
+    this.write(link, envelope)
+    if (entry.links.length < 2 || EPHEMERAL_TYPES.has(type)) return
+    if (entry.raceLog.length < MESH_RACE_RESEND_MAX) {
+      entry.raceLog.push(envelope)
+      return
+    }
+    this.counters.raceLogOverflow += 1
+    if (!entry.raceLogOverflowed) {
+      console.warn('[mesh] corrida com mensagens demais; excedente nao sera reenviado')
+      entry.raceLogOverflowed = true
+    }
+  }
+
   private deliver(entry: MeshEntry, envelope: unknown): void {
     const active = entry.active
     if (!active || !active.connection.open) {
       entry.queue.push(envelope)
       return
     }
-    if (this.inRace(entry, active)) {
-      this.record(active.connection.peer, 'write', active.direction, this.typeOf(envelope))
-    }
-    this.write(active, envelope)
+    this.writeActive(entry, active, envelope)
+  }
+
+  /** Envelope de saida com a proxima sequencia do mesh (D20). */
+  private envelopeOf(message: ProtocolMessage): unknown {
+    return createEnvelope(
+      message.type,
+      message.payload as never,
+      this.selfPeerId,
+      Date.now(),
+      this.nextSeq++
+    )
   }
 
   /** Envia para um par especifico; enfileira se o canal ainda nao abriu. */
   send(peerId: string, message: ProtocolMessage): void {
     const entry = this.entries.get(peerId)
     if (!entry) return
-    this.deliver(
-      entry,
-      createEnvelope(message.type, message.payload as never, this.selfPeerId, Date.now())
-    )
+    this.deliver(entry, this.envelopeOf(message))
   }
 
   /** Serializa o envelope UMA vez e envia para todos os pares conhecidos. */
   broadcast(message: ProtocolMessage, exceptPeerId?: string): void {
-    const envelope = createEnvelope(
-      message.type,
-      message.payload as never,
-      this.selfPeerId,
-      Date.now()
-    )
+    const envelope = this.envelopeOf(message)
     for (const [peerId, entry] of this.entries) {
       if (peerId === exceptPeerId) continue
       this.deliver(entry, envelope)
@@ -382,12 +459,7 @@ export class Mesh {
    */
   sendMany(peerIds: readonly string[], message: ProtocolMessage): void {
     if (peerIds.length === 0) return
-    const envelope = createEnvelope(
-      message.type,
-      message.payload as never,
-      this.selfPeerId,
-      Date.now()
-    )
+    const envelope = this.envelopeOf(message)
     for (const peerId of peerIds) {
       const entry = this.entries.get(peerId)
       if (!entry) continue

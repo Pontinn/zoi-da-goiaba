@@ -37,6 +37,13 @@ export const MESH_RACE_GRACE_MS = 1_500
 export const MESH_RACE_TRACE_MAX = 200
 
 /**
+ * Mensagens de ESTADO escritas durante a corrida de direcao do mesh, guardadas
+ * por par para reenvio na troca de link (D20). Acima disso o excedente nao e
+ * guardado e conta `raceLogOverflow`.
+ */
+export const MESH_RACE_RESEND_MAX = 64
+
+/**
  * Fechamento de link do mesh com `flush`: o PeerJS so envia o aviso de
  * fechamento e NAO fecha localmente (o outro lado e quem fecha). Se o outro
  * lado nao responder (caiu sem sair), o link e fechado localmente depois desta

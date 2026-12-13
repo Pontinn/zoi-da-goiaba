@@ -35,6 +35,33 @@ describe('protocol / envelope', () => {
     expect(isEnvelope(envelope)).toBe(true)
   })
 
+  it('createEnvelope com seq inclui o campo e sem seq e identico ao de antes (D20)', () => {
+    expect(createEnvelope('PING', { seq: 3 }, 'p1', 1234, 7)).toEqual({
+      v: PROTOCOL_VERSION,
+      type: 'PING',
+      from: 'p1',
+      ts: 1234,
+      payload: { seq: 3 },
+      seq: 7
+    })
+    expect('seq' in createEnvelope('PING', { seq: 3 }, 'p1', 1234)).toBe(false)
+  })
+
+  it('validateEnvelope devolve seq valido e trata seq invalido como ausente (D20)', () => {
+    const base = createEnvelope('PING', { seq: 3 }, 'p1', 1234)
+    const ok = validateEnvelope({ ...base, seq: 42 }, 'p1')
+    expect(ok.ok && ok.seq).toBe(42)
+    const absent = validateEnvelope(base, 'p1')
+    expect(absent.ok && absent.seq).toBe(null)
+    for (const seq of ['5', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      const result = validateEnvelope({ ...base, seq }, 'p1')
+      expect(result.ok, `seq ${String(seq)}`).toBe(true)
+      expect(result.ok && result.seq, `seq ${String(seq)}`).toBe(null)
+    }
+    const extra = validateEnvelope({ ...base, seq: 2, futuro: 'x' }, 'p1')
+    expect(extra.ok).toBe(true)
+  })
+
   it('isEnvelope rejeita cascas invalidas', () => {
     expect(isEnvelope(null)).toBe(false)
     expect(isEnvelope([])).toBe(false)
@@ -63,7 +90,8 @@ describe('protocol / validateEnvelope (base da matriz 5c)', () => {
       ok: true,
       message: { type: 'HELLO', payload: { nickname: 'Leo', joinedAt: 5 } },
       from: 'p2',
-      ts: 99
+      ts: 99,
+      seq: null
     })
   })
 
@@ -343,7 +371,8 @@ describe('protocol / mensagens de cursor', () => {
       ok: true,
       message: { type: 'CURSOR_MOVE', payload: move },
       from: 'p2',
-      ts: 7
+      ts: 7,
+      seq: null
     })
     const bad = createEnvelope('CURSOR_MOVE', { ...move, x: '0.3' } as never, 'p2', 7)
     expect(validateEnvelope(bad, 'p2')).toEqual({ ok: false, reason: 'invalid_payload' })
@@ -355,7 +384,8 @@ describe('protocol / mensagens de cursor', () => {
       ok: true,
       message: { type: 'CURSOR_END', payload: { txId: 'a' } },
       from: 'p2',
-      ts: 8
+      ts: 8,
+      seq: null
     })
   })
 
