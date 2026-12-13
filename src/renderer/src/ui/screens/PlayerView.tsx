@@ -71,7 +71,7 @@ interface WaitingState {
  * video (rVFC, um unico disparo) e a prova DECODIFICADA vem da prop de stats,
  * coletada no tick que ja existia. Nenhum listener novo em track ou pconn.
  */
-function useFirstFrameWatch(
+export function useFirstFrameWatch(
   txId: string,
   videoRef: RefObject<HTMLVideoElement>,
   stream: MediaStream | null,
