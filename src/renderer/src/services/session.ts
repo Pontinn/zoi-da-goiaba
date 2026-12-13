@@ -435,24 +435,31 @@ export class Session {
     if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
     const limit = Math.min(ROOM_MAX_LIMIT, Math.max(ROOM_MIN_LIMIT, Math.round(options.limit)))
 
-    const selfPeerId = await this.start()
-    // Falha aqui com unavailable-id significa "codigo ja em uso" (RF-04).
-    await this.peerManager.openDoor(validation.code, 'create')
+    // C4: entrar/criar que falha nao deixa member peer (WebSocket) nem porta
+    // ociosos na Home; cada nova tentativa sobe um peer novo.
+    try {
+      const selfPeerId = await this.start()
+      // Falha aqui com unavailable-id significa "codigo ja em uso" (RF-04).
+      await this.peerManager.openDoor(validation.code, 'create')
 
-    const roomMeta: RoomMeta = {
-      code: validation.code,
-      limit: Number.isFinite(limit) ? limit : ROOM_DEFAULT_LIMIT,
-      createdAt: Date.now()
+      const roomMeta: RoomMeta = {
+        code: validation.code,
+        limit: Number.isFinite(limit) ? limit : ROOM_DEFAULT_LIMIT,
+        createdAt: Date.now()
+      }
+      this.dispatch({
+        kind: 'ROOM_CREATED',
+        roomMeta,
+        selfPeerId,
+        selfInstallId: this.installId,
+        nickname: this.nickname,
+        now: Date.now()
+      })
+      this.startBackgroundTimers()
+    } catch (error) {
+      this.teardown()
+      throw error
     }
-    this.dispatch({
-      kind: 'ROOM_CREATED',
-      roomMeta,
-      selfPeerId,
-      selfInstallId: this.installId,
-      nickname: this.nickname,
-      now: Date.now()
-    })
-    this.startBackgroundTimers()
   }
 
   /** RF-06: entra pelo codigo via canal efemero com o door peer do dono. */
@@ -461,53 +468,60 @@ export class Session {
     if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
     const code = validation.code
 
-    const selfPeerId = await this.start()
-    const deadline = Date.now() + JOIN_PEER_UNAVAILABLE_RETRY_WINDOW_MS
-    let timeoutRetries = JOIN_TIMEOUT_RETRIES
+    // C4: entrar/criar que falha nao deixa member peer (WebSocket) nem porta
+    // ociosos na Home; cada nova tentativa sobe um peer novo.
+    try {
+      const selfPeerId = await this.start()
+      const deadline = Date.now() + JOIN_PEER_UNAVAILABLE_RETRY_WINDOW_MS
+      let timeoutRetries = JOIN_TIMEOUT_RETRIES
 
-    let accept: JoinAcceptPayload | null = null
-    for (;;) {
-      try {
-        accept = await this.requestJoin(code)
-        break
-      } catch (error) {
-        // Janela de indisponibilidade do id durante transferencia de posse (R5).
-        if (error instanceof RoomNotFoundError && Date.now() < deadline) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS)
-          )
-          continue
+      let accept: JoinAcceptPayload | null = null
+      for (;;) {
+        try {
+          accept = await this.requestJoin(code)
+          break
+        } catch (error) {
+          // Janela de indisponibilidade do id durante transferencia de posse (R5).
+          if (error instanceof RoomNotFoundError && Date.now() < deadline) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS)
+            )
+            continue
+          }
+          // O door respondeu mas a admissao nao concluiu (dono ocupado ou canal
+          // perdido no meio): uma segunda tentativa antes de desistir.
+          if (error instanceof JoinTimeoutError && timeoutRetries > 0) {
+            timeoutRetries -= 1
+            continue
+          }
+          throw error
         }
-        // O door respondeu mas a admissao nao concluiu (dono ocupado ou canal
-        // perdido no meio): uma segunda tentativa antes de desistir.
-        if (error instanceof JoinTimeoutError && timeoutRetries > 0) {
-          timeoutRetries -= 1
-          continue
-        }
-        throw error
       }
-    }
 
-    this.dispatch({
-      kind: 'ROOM_JOINED',
-      accept,
-      selfPeerId,
-      selfInstallId: this.installId,
-      now: Date.now()
-    })
-    this.startBackgroundTimers()
-
-    // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
-    // snapshot entra como "novo"). Discar de novo aqui abriria uma SEGUNDA
-    // DataConnection por par e derrubaria a primeira no meio da negociacao,
-    // atrasando o link em centenas de ms. Aqui so falta se apresentar: o `send`
-    // enfileira ate o canal abrir.
-    for (const member of accept.members) {
-      if (member.peerId === selfPeerId) continue
-      this.mesh.send(member.peerId, {
-        type: 'HELLO',
-        payload: { nickname: this.nickname, joinedAt: Date.now() }
+      this.dispatch({
+        kind: 'ROOM_JOINED',
+        accept,
+        selfPeerId,
+        selfInstallId: this.installId,
+        now: Date.now()
       })
+      this.startBackgroundTimers()
+
+      // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
+      // snapshot entra como "novo"). Discar de novo aqui abriria uma SEGUNDA
+      // DataConnection por par e derrubaria a primeira no meio da negociacao,
+      // atrasando o link em centenas de ms. Aqui so falta se apresentar: o `send`
+      // enfileira ate o canal abrir.
+      for (const member of accept.members) {
+        if (member.peerId === selfPeerId) continue
+        this.mesh.send(member.peerId, {
+          type: 'HELLO',
+          payload: { nickname: this.nickname, joinedAt: Date.now() }
+        })
+      }
+    } catch (error) {
+      this.teardown()
+      throw error
     }
   }
 

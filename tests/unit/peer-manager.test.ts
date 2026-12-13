@@ -462,3 +462,29 @@ describe('peer-manager / saude do member peer', () => {
     expect(signaling.slice(-2)).toEqual([false, true])
   })
 })
+
+describe('peer-manager / member peer que falha ao abrir (C4)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('erro no registro destroi o peer e nao deixa ele para ser reaproveitado', async () => {
+    const { manager, created } = setup((peer, index) => {
+      if (index === 0) void Promise.resolve().then(() => peer.fail('network'))
+      else acceptSoon(peer, index)
+    })
+    await expect(manager.startMemberPeer()).rejects.toThrow()
+    expect(created[0]!.destroyed).toBe(true)
+    expect(manager.memberPeerId).toBe('')
+
+    // A nova tentativa sobe um peer NOVO em vez de devolver o abortado.
+    await manager.startMemberPeer()
+    expect(created).toHaveLength(2)
+    expect(manager.memberPeerId).toBe(created[1]!.id)
+    manager.destroy()
+  })
+})

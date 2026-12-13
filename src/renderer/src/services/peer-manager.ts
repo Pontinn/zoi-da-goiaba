@@ -211,6 +211,10 @@ export class PeerManager {
       }
       const onError = (error: PeerError<string>): void => {
         peer.off('open', onOpen)
+        // C4: o peer abortado nunca e reaproveitado (a proxima tentativa sobe
+        // um novo) e nao fica com o WebSocket aberto.
+        if (this.memberPeer === peer) this.memberPeer = null
+        destroyPeerSafely(peer)
         reject(new SignalingError(error.type, error.message))
       }
       peer.once('open', onOpen)

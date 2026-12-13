@@ -611,3 +611,46 @@ describe('session / gancho de membro que saiu (C1)', () => {
     expect(notifiedWithLeft.slice(before).every((count) => count === 1)).toBe(true)
   })
 })
+
+describe('session / entrar ou criar que falha desmonta tudo (C4)', () => {
+  it('joinRoom rejeitado chama o destroy do peer manager', async () => {
+    const { session } = makeSession()
+    const peerManager = (
+      session as unknown as {
+        peerManager: { startMemberPeer: () => Promise<string>; destroy: () => void }
+      }
+    ).peerManager
+    peerManager.startMemberPeer = () => Promise.reject(new Error('sinalizacao fora'))
+    const destroy = vi.fn()
+    peerManager.destroy = destroy
+
+    await expect(session.joinRoom(CODE)).rejects.toThrow('sinalizacao fora')
+    expect(destroy).toHaveBeenCalledTimes(1)
+    expect(session.getState().phase).toBe('idle')
+  })
+
+  it('createRoom com porta recusada chama o destroy do peer manager', async () => {
+    const { session } = makeSession()
+    const peerManager = (
+      session as unknown as {
+        peerManager: { openDoor: () => Promise<void>; destroy: () => void }
+      }
+    ).peerManager
+    peerManager.openDoor = () => Promise.reject(new Error('codigo em uso'))
+    const destroy = vi.fn()
+    peerManager.destroy = destroy
+
+    await expect(session.createRoom({ code: CODE, limit: 6 })).rejects.toThrow('codigo em uso')
+    expect(destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('codigo invalido falha antes de subir peer e sem desmontar nada', async () => {
+    const { session } = makeSession()
+    const peerManager = (session as unknown as { peerManager: { destroy: () => void } }).peerManager
+    const destroy = vi.fn()
+    peerManager.destroy = destroy
+
+    await expect(session.joinRoom('')).rejects.toThrow('Codigo invalido')
+    expect(destroy).not.toHaveBeenCalled()
+  })
+})
