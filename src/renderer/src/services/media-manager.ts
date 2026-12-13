@@ -19,7 +19,8 @@ import {
   ICE_ATTACH_MAX_ATTEMPTS,
   ICE_ATTACH_RETRY_INTERVAL_MS,
   MEDIA_STALL_TIMEOUT_MS,
-  OUTGOING_ANSWER_TIMEOUT_MS
+  OUTGOING_ANSWER_TIMEOUT_MS,
+  PULL_ANSWER_TIMEOUT_MS
 } from '@shared/config'
 import type { AudioExclusionUnavailableReason, ZoiApi } from '@shared/ipc'
 import { PRESETS } from '@shared/presets'
@@ -127,6 +128,8 @@ interface PullCall {
   call: MediaConnection
   stream: MediaStream
   release: () => void
+  /** Prazo de atendimento da reversa (C1c). */
+  answerTimer: ReturnType<typeof setTimeout> | null
 }
 
 function stopTracks(stream: MediaStream): void {
@@ -1004,12 +1007,39 @@ export class MediaManager implements MediaHooks {
       dummy.release()
       return
     }
+    // S7: com o member peer `disconnected` o PeerJS devolve `undefined` em vez
+    // de lancar; sem esta checagem o canvas e o AudioContext mudos ficariam vivos.
+    if (!call) {
+      console.warn(`[media] nao foi possivel puxar a transmissao ${txId}: sinalizacao fora`)
+      stopTracks(dummy.stream)
+      dummy.release()
+      return
+    }
 
     console.info(`[media] a chamada de ${txPeerId} nao chegou; puxando ${txId} na outra direcao`)
     this.closePull(txId)
     this.detachIncoming(txId)
-    this.pullCalls.set(txId, { call, stream: dummy.stream, release: dummy.release })
+    const pull: PullCall = {
+      call,
+      stream: dummy.stream,
+      release: dummy.release,
+      answerTimer: null
+    }
+    this.pullCalls.set(txId, pull)
     this.bindIncoming(call, txId, `media-pull-out:${shortPeerId(txPeerId)}`)
+    // Reversa sem resposta (recusada ou perdida) depois do prazo: solta a
+    // chamada e a stream ficticia. A falha continua marcada (overlay visivel) e
+    // `pullAttempts` continua marcado (sem laco de novas tentativas).
+    pull.answerTimer = setTimeout(() => {
+      pull.answerTimer = null
+      if (this.pullCalls.get(txId)?.call !== call) return
+      if (call.peerConnection?.signalingState !== 'have-local-offer') return
+      console.warn(`[media] pull de ${txId} sem resposta; fechado`)
+      // `detachIncoming` ANTES: assim o `close` da reversa nao passa pelo
+      // handler de `bindIncoming`, que limparia a falha e liberaria um novo pull.
+      this.detachIncoming(txId)
+      this.closePull(txId)
+    }, PULL_ANSWER_TIMEOUT_MS)
   }
 
   /**
@@ -1057,6 +1087,8 @@ export class MediaManager implements MediaHooks {
     const pull = this.pullCalls.get(txId)
     if (!pull) return
     this.pullCalls.delete(txId)
+    if (pull.answerTimer !== null) clearTimeout(pull.answerTimer)
+    pull.answerTimer = null
     stopTracks(pull.stream)
     pull.release()
     pull.call.close()

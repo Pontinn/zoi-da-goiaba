@@ -10,7 +10,8 @@ import {
   CODEC_MAX_DOWNGRADES,
   CODEC_MEMBER_GRACE_MS,
   MEDIA_STALL_TIMEOUT_MS,
-  OUTGOING_ANSWER_TIMEOUT_MS
+  OUTGOING_ANSWER_TIMEOUT_MS,
+  PULL_ANSWER_TIMEOUT_MS
 } from '@shared/config'
 import type { VideoCodecId } from '@shared/codecs'
 import type { MediaConnection } from 'peerjs'
@@ -2104,5 +2105,97 @@ describe('media-manager / membro que saiu e rechamada so do roster (C1, C1b)', (
     expect(dialed.length).toBe(before)
     manager.onPeerRecovered('dono')
     expect(dialed.length).toBe(before + 1)
+  })
+})
+
+describe('media-manager / pull recusado limpo (C1c, S7, AC-B05)', () => {
+  beforeEach(() => {
+    failureNotices.length = 0
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Espectador cuja chamada do dono travou: a reversa sai e fica sem resposta. */
+  function pulling(): {
+    manager: MediaManager
+    dialed: OutgoingRecord[]
+    dummies: FakeOutStream[]
+    released: FakeOutStream[]
+  } {
+    const dialed: OutgoingRecord[] = []
+    const harness = pullingManager(stateWithTransmission(), dialed)
+    const fake = new FakeCall('dono', { txId: 'tx1' }, new FakePeerConnection())
+    call(harness.manager, fake)
+    vi.advanceTimersByTime(MEDIA_STALL_TIMEOUT_MS + 10)
+    const pull = dialed[0]?.call.peerConnection
+    if (!pull) throw new Error('a reversa deveria existir')
+    pull.signalingState = 'have-local-offer'
+    return { ...harness, dialed }
+  }
+
+  function internalsOf(manager: MediaManager): {
+    pullCalls: Map<string, unknown>
+    incomingCalls: Map<string, unknown>
+  } {
+    return manager as unknown as {
+      pullCalls: Map<string, unknown>
+      incomingCalls: Map<string, unknown>
+    }
+  }
+
+  it('reversa sem resposta depois do prazo e fechada e solta a ficticia 1x', () => {
+    const { manager, dialed, released, dummies } = pulling()
+    vi.advanceTimersByTime(PULL_ANSWER_TIMEOUT_MS)
+    expect(internalsOf(manager).pullCalls.size).toBe(0)
+    expect(internalsOf(manager).incomingCalls.has('tx1')).toBe(false)
+    expect(released).toEqual([dummies[0]])
+    expect(dialed[0]?.call.closed).toBe(true)
+    // A falha continua marcada (overlay) e nao ha nova tentativa.
+    expect([...manager.getMediaFailures()]).toEqual(['tx1'])
+    vi.advanceTimersByTime(MEDIA_STALL_TIMEOUT_MS * 3)
+    expect(dialed).toHaveLength(1)
+    manager.teardown()
+    expect(released).toHaveLength(1)
+  })
+
+  it('reversa respondida dentro do prazo nao e fechada', () => {
+    const { manager, dialed, released } = pulling()
+    vi.advanceTimersByTime(PULL_ANSWER_TIMEOUT_MS - 100)
+    const pc = dialed[0]?.call.peerConnection
+    if (pc) pc.signalingState = 'stable'
+    vi.advanceTimersByTime(1_000)
+    expect(internalsOf(manager).pullCalls.size).toBe(1)
+    expect(released).toEqual([])
+    manager.teardown()
+  })
+
+  it('callPeer devolvendo undefined (sinalizacao fora) solta a ficticia na hora (S7)', () => {
+    const dummies: FakeOutStream[] = []
+    const released: FakeOutStream[] = []
+    const state = stateWithTransmission()
+    const manager = new MediaManager(
+      {
+        getState: () => state,
+        notifyMediaFailure: () => {},
+        callPeer: () => undefined
+      } as unknown as Session,
+      () => {
+        const dummy = new FakeOutStream(['video', 'audio'])
+        dummies.push(dummy)
+        return { stream: dummy as unknown as MediaStream, release: () => released.push(dummy) }
+      }
+    )
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fake = new FakeCall('dono', { txId: 'tx1' }, new FakePeerConnection())
+    call(manager, fake)
+    vi.advanceTimersByTime(MEDIA_STALL_TIMEOUT_MS + 10)
+    expect(released).toEqual([dummies[0]])
+    expect(dummies[0]?.tracks.every((track) => track.stopped)).toBe(true)
+    expect(internalsOf(manager).pullCalls.size).toBe(0)
+    warn.mockRestore()
+    manager.teardown()
   })
 })
