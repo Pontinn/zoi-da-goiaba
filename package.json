@@ -35,6 +35,12 @@
     "zoi-audio-capture": "file:native/zoi-audio-capture"
   },
   "devDependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/app": "9.0.2",
+    "@capacitor/cli": "9.2.0",
+    "@capacitor/clipboard": "9.0.2",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/preferences": "9.0.2",
     "@eslint/js": "9.39.5",
     "@playwright/test": "1.62.1",
     "@types/node": "22.20.1",

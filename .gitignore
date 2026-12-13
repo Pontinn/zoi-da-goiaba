@@ -16,6 +16,12 @@ release/
 .env
 .env.*
 
+# Android: chave de assinatura propria do usuario NUNCA entra no repo
+*.jks
+*.keystore
+android/keystore.properties
+android/app/release/
+
 # Caches de ferramentas
 .vite/
 coverage/
