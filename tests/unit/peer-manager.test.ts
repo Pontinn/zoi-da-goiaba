@@ -29,6 +29,8 @@ class FakePeer {
   destroyed = false
   disconnected = false
   reconnectCalls = 0
+  /** Getter publico do PeerJS (conexoes por par); lido por `destroyPeerSafely`. */
+  readonly connections: Record<string, Array<{ close(): void }>> = {}
   /** O que o "servidor" responde ao proximo `reconnect()` (assincrono). */
   onReconnect: (() => void) | null = null
 

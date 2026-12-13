@@ -102,6 +102,30 @@ function isUnregistered(peer: Peer | null): boolean {
   return peer.destroyed || peer.disconnected || !peer.open
 }
 
+/**
+ * Destroi o peer fechando ANTES cada conexao de cada par. Contorno do defeito
+ * do PeerJS 1.5.5: `_cleanupPeer` (bundler.mjs:1745-1756) percorre o MESMO
+ * array que `close()` encurta com `splice` via `_removeConnection`
+ * (bundler.mjs:1695-1703), entao com 2+ conexoes para o mesmo par o
+ * `destroy()` puro fecha so posicoes alternadas e perde as demais (PC e
+ * sockets UDP vivos). Aqui cada array e COPIADO antes de fechar; `close()` de
+ * conexao ja fechada e idempotente.
+ */
+export function destroyPeerSafely(peer: Peer): void {
+  if (peer.destroyed) return
+  const groups = Object.values(peer.connections as Record<string, Array<{ close(): void }>>)
+  for (const group of groups) {
+    for (const connection of [...group]) {
+      try {
+        connection.close()
+      } catch (error) {
+        console.warn('[peer] falha ao fechar conexao antes do destroy:', error)
+      }
+    }
+  }
+  peer.destroy()
+}
+
 function stamp(): string {
   return new Date().toISOString().slice(11, 23)
 }
@@ -354,7 +378,7 @@ export class PeerManager {
     this.disposeMemberSignaling?.()
     this.disposeMemberSignaling = null
     if (this.memberPeer) {
-      this.memberPeer.destroy()
+      destroyPeerSafely(this.memberPeer)
       this.memberPeer = null
     }
   }
@@ -378,7 +402,7 @@ export class PeerManager {
     if (!this.doorPeer) return
     const peer = this.doorPeer
     this.doorPeer = null
-    peer.destroy()
+    destroyPeerSafely(peer)
   }
 
   private clearMemberReconnectTimer(): void {
@@ -465,7 +489,7 @@ export class PeerManager {
       }
       const onError = (error: PeerError<string>): void => {
         peer.off('open', onOpen)
-        peer.destroy()
+        destroyPeerSafely(peer)
         reject(new SignalingError(error.type, error.message))
       }
       peer.once('open', onOpen)
