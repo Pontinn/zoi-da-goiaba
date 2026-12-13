@@ -323,3 +323,126 @@ Churn em detalhe (endpoints ligados a endereco comparados com a rodada 1; serie 
 - Fatos: (1) nas duas execucoes as CONTAGENS de B e A ficaram constantes da rodada 1 a 10 (exceto a rodada 5 da suite, que voltou na 6) e B voltou a Home com 0(0)/0/0/0: nao ha crescimento. (2) A assercao falha porque, a cada rodada, os endpoints ligados a endereco de algumas RTCPeerConnection sao TROCADOS (mesmo numero, portas novas): em B 4 (um PC), em A 16 (quatro PCs). O roteiro do churn mata e reabre C com outra instalacao e para/reinicia a transmissao de A em toda rodada, entao esses PCs sao refeitos por roteiro; a regra M6 compara o conjunto estrito com a rodada 1 e acusa a troca como "novo + sumido". Na M6 o conjunto estrito foi validado no S1 (vazamento real), nao no churn.
 - Rodada 5 da suite completa: B com 1 PC a mais (rtcAlive 3, +4 ligados) e A com 4 UDP a menos (mesmo rtcAlive 4); na rodada 6 os dois voltaram a 8/0/2/1 e 20/0/4/2. Nao se repetiu no isolado. Nao investigado (fora do escopo da medicao).
 - Veredito: o churn NAO cumpre o criterio escrito (M6) em 2 de 2 execucoes, entao o portao D19 NAO fecha. Nao mudei criterio nem assercao. Decisao do orquestrador: como o criterio de churn deve tratar PCs refeitos por roteiro (ex.: comparar por contagem de ligados por PC, ou conjunto so dos PCs com pares que nao mudam). Nada aqui e declarado causa do sintoma de campo alem do medido.
+
+## Parte A - Sonda de capacidades no aparelho real (Feature 6.5)
+
+Aparelho: Samsung SM-A235M, Android 14, WebView Chrome 158 (`Chrome/158.0.8127.92`), tela 856x384 em paisagem, dpr 2,8125. Sonda rodada pelo usuario em 2026-12-13 (22:36 UTC) com o APK de debug 0.5.2 (tela `DeviceProbeScreen`, commit e6dddfb). Bruto: `DEVICE-PROBE-RESULT_mobile-viewer.json` (nesta mesma pasta, commitado junto; nao tem segredo, so o user agent do aparelho) e copia abaixo. Decisoes = as do bloco "Resultado da sonda (1 aparelho, D22)" da SPEC rev 6 (Feature 6.5), regras do passo 3 aplicadas; nada re-decidido aqui.
+
+| Item | Medido | Regra -> decisao |
+|---|---|---|
+| P1 | ok: `play()` com som SEM gesto | nada muda: o botao "Toque para ativar o som" (11.3 passo 5) fica so como FALLBACK, nao e o caminho esperado neste aparelho |
+| P2 | ok | idem |
+| P3 | ok: `AudioContext` `running` sem gesto e apos `resume()` | o pull FUNCIONA no celular: `startMediaPull` NAO e desligado no mobile |
+| P4 | ok: `captureStream` com track `live` | idem P3 |
+| P5 | ok: `wakeLock.request('screen')` resolveu | RF-A49 pela API (9.2), sem fallback |
+| P6 | VP8, VP9, H264, AV1: todos `supported` e `smooth`; `powerEfficient` so VP9 e H264 (a sonda marca "falhou" porque exige os 3 em todos) | registrado; consequencia na 8.2 (nota rev 6): com `requirePowerEfficient` o celular anuncia `[VP9, H264, VP8]` (VP8 = piso) e recebe VP9/H264 em vez de AV1 por software |
+| P7 | 158 (minimo 120) | gate nao exercitado neste aparelho; AC-A23 manual fica "nao exercitado" sem aparelho antigo |
+| P8 | paisagem: esquerda 24, direita 48, topo 25, baixo 0 (px) | area segura OBRIGATORIA (10.1 passo 4), nas DUAS orientacoes (D21); retrato nao medido |
+| P9 | timers NAO congelaram com a tela bloqueada 5 s (maior intervalo 1001 ms, 19 ticks) | regra nao previa: consequencias na 9.1 (nota rev 6) e no RF-A53 (parar o audio de proposito); um aparelho nao prova os outros: os dois comportamentos (congela e nao congela) sao tratados e testados |
+
+- Limite: UM aparelho. Um segundo Android, se aparecer, repete a sonda (passo 2 da 6.5) e qualquer divergencia volta ao orquestrador.
+- Portao das Sprints 8-11: ABERTO (SPIKE-RESULTS com P1-P8 de 1 aparelho real e a decisao de cada regra).
+
+Bruto (copia de `DEVICE-PROBE-RESULT_mobile-viewer.json`):
+
+```json
+{
+  "sonda": "zoi-mobile-probe",
+  "versaoApp": "0.5.2",
+  "data": "2026-12-13T22:36:15.217Z",
+  "userAgent": "Mozilla/5.0 (Linux; Android 14; SM-A235M Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/158.0.8127.92 Mobile Safari/537.36",
+  "tela": {
+    "largura": 856,
+    "altura": 384,
+    "dpr": 2.8125
+  },
+  "itens": {
+    "P1": {
+      "status": "ok",
+      "detalhe": "play() resolveu e o video seguiu tocando com som",
+      "dados": null
+    },
+    "P2": {
+      "status": "ok",
+      "detalhe": "play() resolveu e o video seguiu tocando com som",
+      "dados": null
+    },
+    "P3": {
+      "status": "ok",
+      "detalhe": "sem gesto: running; apos resume(): running",
+      "dados": {
+        "semGesto": "running",
+        "aposResume": "running"
+      }
+    },
+    "P4": {
+      "status": "ok",
+      "detalhe": "track de video live",
+      "dados": null
+    },
+    "P5": {
+      "status": "ok",
+      "detalhe": "request(\"screen\") resolveu",
+      "dados": null
+    },
+    "P6": {
+      "status": "falhou",
+      "detalhe": "supported+smooth+powerEfficient: VP9, H264",
+      "dados": {
+        "VP8": {
+          "contentType": "video/VP8",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": false
+        },
+        "VP9": {
+          "contentType": "video/VP9;profile-id=0",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": true
+        },
+        "H264": {
+          "contentType": "video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": true
+        },
+        "AV1": {
+          "contentType": "video/AV1;level-idx=5;profile=0;tier=0",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": false
+        }
+      }
+    },
+    "P7": {
+      "status": "ok",
+      "detalhe": "Chrome/158 (minimo 120)",
+      "dados": {
+        "major": 158,
+        "userAgent": "Mozilla/5.0 (Linux; Android 14; SM-A235M Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/158.0.8127.92 Mobile Safari/537.36"
+      }
+    },
+    "P8": {
+      "status": "ok",
+      "detalhe": "esquerda 24px, direita 48px, topo 25px, baixo 0px",
+      "dados": {
+        "left": 24,
+        "right": 48,
+        "top": 25,
+        "bottom": 0
+      }
+    },
+    "P9": {
+      "status": "ok",
+      "detalhe": "timers seguiram com a tela bloqueada (maior intervalo 1001 ms)",
+      "dados": {
+        "maxGapMs": 1001,
+        "frozen": false,
+        "ticks": 19
+      }
+    }
+  }
+}
+
+```
