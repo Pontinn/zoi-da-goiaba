@@ -204,6 +204,11 @@ export interface OwnerAdmitEvent {
   member: RosterMember
   members: RosterMember[]
   rosterVersion: number
+  /**
+   * Reentrada com prova de posse (Feature 7.2): peerId do fantasma que este
+   * membro substitui. Ja vem FORA de `members`.
+   */
+  replacedPeerId?: string
   now: number
 }
 
@@ -1004,6 +1009,9 @@ function applySnapshot(
     if (link) peerLinks[pending.peerId] = { ...link, status: 'up', lastSeenAt: now }
     if (!announcedPeers.includes(pending.peerId)) {
       announcedPeers.push(pending.peerId)
+      // Reentrada (Feature 7.2): o HELLO do celular de volta chegou antes do
+      // roster que troca o fantasma de mesmo installId; volta silenciosa.
+      if (isRejoinOf(state, nextMembers, pending.peerId)) continue
       effects.push({ kind: 'playSound', sound: 'entered' })
       effects.push({
         kind: 'showToast',
@@ -1058,6 +1066,22 @@ function applySnapshot(
 }
 
 /** Sons/toasts dirigidos por `lastChange` (tabela 5.A, AC-23 revisao 5). */
+/** `peerId` substitui, neste snapshot, um membro removido de mesmo installId. */
+function isRejoinOf(
+  previous: RoomState,
+  nextMembers: readonly RosterMember[],
+  peerId: string
+): boolean {
+  const target = nextMembers.find((member) => member.peerId === peerId)
+  if (!target) return false
+  return previous.members.some(
+    (member) =>
+      member.peerId !== peerId &&
+      member.installId === target.installId &&
+      !nextMembers.some((next) => next.peerId === member.peerId)
+  )
+}
+
 function effectsForChange(
   previous: RoomState,
   nextMembers: readonly RosterMember[],
@@ -1072,6 +1096,17 @@ function effectsForChange(
     case 'join': {
       if (announced.includes(targetPeerId)) return { effects: [], announcedPeers: announced }
       announced.push(targetPeerId)
+      // Reentrada (Feature 7.2): o fantasma de MESMO installId saiu neste mesmo
+      // snapshot. E a mesma pessoa voltando: nem "saiu" nem "entrou".
+      if (isRejoinOf(previous, nextMembers, targetPeerId)) {
+        const kept = new Set(nextMembers.map((member) => member.peerId))
+        return {
+          effects: [],
+          announcedPeers: announced.filter(
+            (peerId) => kept.has(peerId) || !previous.members.some((m) => m.peerId === peerId)
+          )
+        }
+      }
       const nickname =
         nextMembers.find((member) => member.peerId === targetPeerId)?.nickname ?? 'alguem'
       return {
@@ -1300,6 +1335,10 @@ function applyQuarantineTick(state: RoomState, event: HelloQuarantineEvent): Red
 // --- acoes do dono ---------------------------------------------------------
 
 function applyOwnerAdmit(state: RoomState, event: OwnerAdmitEvent): ReducerResult {
+  const ghostPeerId = event.replacedPeerId
+  if (ghostPeerId !== undefined && findMember(state, ghostPeerId)) {
+    return applyOwnerAdmitReplacing(state, event, ghostPeerId)
+  }
   const members = markOwner(event.members, state.ownerPeerId ?? state.selfPeerId)
   const nextState: RoomState = {
     ...state,
@@ -1332,6 +1371,64 @@ function applyOwnerAdmit(state: RoomState, event: OwnerAdmitEvent): ReducerResul
     }
   ]
   if (!alreadyAnnounced) {
+    effects.push(
+      { kind: 'playSound', sound: 'entered' },
+      { kind: 'showToast', tone: 'success', text: `${event.member.nickname} entrou na sala.` }
+    )
+  }
+  return { state: nextState, effects }
+}
+
+/**
+ * Reentrada: o fantasma sai como em `removeMemberAsOwner`, mas SEM som/toast
+ * de "saiu" nem de "entrou" (e a mesma pessoa voltando), e com um unico
+ * ROSTER_UPDATE kind 'join'.
+ */
+function applyOwnerAdmitReplacing(
+  state: RoomState,
+  event: OwnerAdmitEvent,
+  ghostPeerId: string
+): ReducerResult {
+  const newPeerId = event.member.peerId
+  const members = markOwner(
+    event.members.filter((member) => member.peerId !== ghostPeerId),
+    state.ownerPeerId ?? state.selfPeerId
+  )
+  const { transmissions } = dropTransmissionsOf(state, [ghostPeerId])
+  const ghostAnnounced = state.announcedPeers.includes(ghostPeerId)
+  const announcedPeers = state.announcedPeers.filter((peerId) => peerId !== ghostPeerId)
+  if (!announcedPeers.includes(newPeerId)) announcedPeers.push(newPeerId)
+  const peerLinks = withoutKeys(state.peerLinks, [ghostPeerId])
+  peerLinks[newPeerId] = state.peerLinks[newPeerId] ?? {
+    peerId: newPeerId,
+    status: 'connecting',
+    since: event.now,
+    lastSeenAt: event.now
+  }
+  const nextState: RoomState = {
+    ...state,
+    rosterVersion: event.rosterVersion,
+    members,
+    transmissions,
+    watching: withoutKeys(state.watching, [ghostPeerId]),
+    quality: withoutKeys(state.quality, [ghostPeerId]),
+    decodeCapabilities: withoutKeys(state.decodeCapabilities, [ghostPeerId]),
+    peerLinks,
+    announcedPeers,
+    selfWatchingTxId: transmissions[state.selfWatchingTxId ?? ''] ? state.selfWatchingTxId : null
+  }
+  const effects: Effect[] = [
+    { kind: 'closeConnection', peerId: ghostPeerId },
+    {
+      kind: 'broadcast',
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: buildRosterUpdate(nextState, { kind: 'join', targetPeerId: newPeerId })
+      }
+    }
+  ]
+  // Fantasma que nunca foi anunciado (raro): a volta e a primeira aparicao.
+  if (!ghostAnnounced && !state.announcedPeers.includes(newPeerId)) {
     effects.push(
       { kind: 'playSound', sound: 'entered' },
       { kind: 'showToast', tone: 'success', text: `${event.member.nickname} entrou na sala.` }

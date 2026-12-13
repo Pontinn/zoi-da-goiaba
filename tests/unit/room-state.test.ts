@@ -1844,3 +1844,90 @@ describe('room-state / viewerPeerIdsOf', () => {
     expect(viewerPeerIdsOf({ ...state, watching: { outro: null } }, 'A')).toEqual([])
   })
 })
+
+// --- mobile-viewer Feature 7.2: reentrada substitui o fantasma ---------------
+
+describe('room-state / reentrada do celular (7.2)', () => {
+  const ghost: RosterMember = {
+    ...member('cel-old', 50),
+    installId: 'install-cel',
+    nickname: 'Cel',
+    clientKind: 'mobile',
+    rejoinKeyHash: 'H'.repeat(43)
+  }
+  const back: RosterMember = { ...ghost, peerId: 'cel-new', rejoinKeyHash: 'N'.repeat(43) }
+
+  it('OWNER_ADMIT com replacedPeerId tira o fantasma sem som, sem toast e fecha o link dele', () => {
+    const base = ownerState([member('owner', 0, true), member('pc-1', 10), ghost])
+    const state: RoomState = {
+      ...base,
+      watching: { 'cel-old': 'tx-1' },
+      quality: { 'cel-old': { level: 'good', rttMs: 5, inboundBitrateKbps: null, receivedAt: 1 } }
+    }
+    const members = [member('owner', 0, true), member('pc-1', 10), back]
+    const result = reduce(state, {
+      kind: 'OWNER_ADMIT',
+      member: back,
+      members,
+      rosterVersion: 4,
+      replacedPeerId: 'cel-old',
+      now: 500
+    })
+    expect(sounds(result.effects)).toEqual([])
+    expect(result.effects.some((effect) => effect.kind === 'showToast')).toBe(false)
+    expect(result.effects).toContainEqual({ kind: 'closeConnection', peerId: 'cel-old' })
+    const updates = broadcasts(result.effects)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]).toMatchObject({
+      type: 'ROSTER_UPDATE',
+      payload: { lastChange: { kind: 'join', targetPeerId: 'cel-new' } }
+    })
+    expect(result.state.members.map((entry) => entry.peerId)).toEqual(['owner', 'pc-1', 'cel-new'])
+    expect(result.state.watching['cel-old']).toBeUndefined()
+    expect(result.state.quality['cel-old']).toBeUndefined()
+    expect(result.state.peerLinks['cel-old']).toBeUndefined()
+    expect(result.state.announcedPeers).toContain('cel-new')
+    expect(result.state.announcedPeers).not.toContain('cel-old')
+  })
+
+  it('PC membro recebendo o snapshot da troca: nem "saiu" nem "entrou"', () => {
+    const state = joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10), ghost], 'owner')
+    const withAnnounced: RoomState = { ...state, announcedPeers: ['owner', 'pc-1', 'cel-old'] }
+    const result = reduce(withAnnounced, {
+      kind: 'MESSAGE',
+      from: 'owner',
+      now: 2_000,
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: rosterUpdate({
+          rosterVersion: 4,
+          members: [member('owner', 0, true), member('pc-1', 10), back],
+          lastChange: { kind: 'join', targetPeerId: 'cel-new' }
+        })
+      }
+    })
+    expect(sounds(result.effects)).toEqual([])
+    expect(result.effects.some((effect) => effect.kind === 'showToast')).toBe(false)
+    expect(result.effects).toContainEqual({ kind: 'closeConnection', peerId: 'cel-old' })
+    expect(result.state.announcedPeers).toContain('cel-new')
+    expect(result.state.announcedPeers).not.toContain('cel-old')
+  })
+
+  it('entrada comum de outro installId no mesmo snapshot ainda toca "entrou"', () => {
+    const state = joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10)], 'owner')
+    const result = reduce(state, {
+      kind: 'MESSAGE',
+      from: 'owner',
+      now: 2_000,
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: rosterUpdate({
+          rosterVersion: 4,
+          members: [member('owner', 0, true), member('pc-1', 10), member('pc-2', 20)],
+          lastChange: { kind: 'join', targetPeerId: 'pc-2' }
+        })
+      }
+    })
+    expect(sounds(result.effects)).toEqual(['entered'])
+  })
+})

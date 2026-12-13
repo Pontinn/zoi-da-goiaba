@@ -11,6 +11,7 @@ import {
 import { createEnvelope, type JoinAcceptPayload } from '@shared/protocol'
 import { toPeerId } from '@renderer/core/room-code'
 import { Session } from '@renderer/services/session'
+import { createRejoinKey, hashRejoinKey } from '@renderer/services/rejoin-key'
 
 const CODE = 'sala-teste'
 const DOOR_ID = toPeerId(CODE)
@@ -362,6 +363,50 @@ describe('session / dial-back da admissao no lado do DONO', () => {
       expect.objectContaining({ type: 'JOIN_ACCEPT', from: DOOR_ID })
     ])
     expect(session.getState().members.map((member) => member.peerId)).toContain('candidato')
+    session.teardown()
+  })
+
+  it('reentrada pela porta: chave certa troca o fantasma, chave errada nao (7.2)', async () => {
+    const { session } = await ownerSession()
+    const key = createRejoinKey()
+    const hash = await hashRejoinKey(key)
+    const admitOver = async (peer: string, payload: Record<string, unknown>) => {
+      const connection = new FakeConnection(peer, { memberPeerId: peer })
+      internals(session).handleDoorConnection(connection)
+      connection.open = true
+      connection.emit('open')
+      connection.emit('data', createEnvelope('JOIN_REQUEST', payload as never, peer, 0))
+      await vi.advanceTimersByTimeAsync(1)
+      return connection
+    }
+    const base = { nickname: 'Cel', installId: 'i-cel', clientKind: 'mobile' }
+    await admitOver('cel-1', { ...base, memberPeerId: 'cel-1', rejoinKeyHash: hash })
+    expect(session.getState().members.map((member) => member.peerId)).toContain('cel-1')
+
+    // Chave errada: entrada comum, o fantasma fica.
+    await admitOver('cel-2', {
+      ...base,
+      memberPeerId: 'cel-2',
+      rejoin: [{ previousPeerId: 'cel-1', key: createRejoinKey() }]
+    })
+    expect(session.getState().members.map((member) => member.peerId)).toEqual(
+      expect.arrayContaining(['cel-1', 'cel-2'])
+    )
+
+    // Chave certa: cel-1 sai, cel-3 entra.
+    const ok = await admitOver('cel-3', {
+      ...base,
+      memberPeerId: 'cel-3',
+      rejoin: [{ previousPeerId: 'cel-1', key }]
+    })
+    expect(ok.sent).toEqual([expect.objectContaining({ type: 'JOIN_ACCEPT' })])
+    const peers = session.getState().members.map((member) => member.peerId)
+    expect(peers).toContain('cel-3')
+    expect(peers).not.toContain('cel-1')
+    // A troca e silenciosa no dono: nenhum "saiu" e so dois "entrou" (cel-1, cel-2).
+    const counts = session.debugEffectCounts()
+    expect(counts['sound:left']).toBeUndefined()
+    expect(counts['sound:entered']).toBe(2)
     session.teardown()
   })
 

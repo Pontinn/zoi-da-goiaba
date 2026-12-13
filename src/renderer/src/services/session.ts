@@ -21,6 +21,7 @@ import {
 } from '@shared/config'
 import {
   createEnvelope,
+  isJoinRequestPayload,
   validateEnvelope,
   type JoinAcceptPayload,
   type JoinRejectReason,
@@ -58,6 +59,7 @@ import {
 } from './peer-manager'
 import { IS_MOBILE } from '../platform'
 import { ReconnectionManager } from './reconnection'
+import { hashRejoinKey } from './rejoin-key'
 import {
   StatsMonitor,
   type InboundEntry,
@@ -223,6 +225,29 @@ const noopMediaHooks: MediaHooks = {
   outboundEntries: () => [],
   onOutboundVideoStats: () => {},
   teardown: () => {}
+}
+
+/** Provas de reentrada de um JOIN_REQUEST bruto (ate 2); invalido -> []. */
+function rejoinProofsOf(raw: unknown): RejoinProof[] {
+  if (typeof raw !== 'object' || raw === null) return []
+  const payload = (raw as { payload?: unknown }).payload
+  if (!isJoinRequestPayload(payload) || !payload.rejoin) return []
+  return payload.rejoin.slice(0, 2)
+}
+
+/** sha256 de cada prova, na ordem; falha no hash -> `hash: null`. */
+async function hashRejoinProofs(
+  proofs: readonly RejoinProof[]
+): Promise<Array<{ previousPeerId: string; hash: string | null }>> {
+  return Promise.all(
+    proofs.map(async ({ previousPeerId, key }) => {
+      try {
+        return { previousPeerId, hash: await hashRejoinKey(key) }
+      } catch {
+        return { previousPeerId, hash: null }
+      }
+    })
+  )
 }
 
 export class Session {
@@ -929,52 +954,16 @@ export class Session {
 
     connection.on('data', (raw: unknown) => {
       clearTimeout(idleTimer)
-      const roomMeta = this.state.roomMeta
-      if (!isOwner(this.state) || !roomMeta) {
-        connection.close()
+      // Sem provas de reentrada (todo PC, celular na primeira entrada) a
+      // resposta segue SINCRONA como sempre; com provas, espera o sha256.
+      const proofs = rejoinProofsOf(raw)
+      if (proofs.length === 0) {
+        this.answerJoinRequest(connection, raw, closeSoon, [])
         return
       }
-
-      // O candidato valida a resposta contra o peerId do DOOR, que e o peer ao
-      // qual ELE se conectou (matriz 5c), nao contra o member peer do dono.
-      const doorPeerId = toPeerId(roomMeta.code)
-
-      const decision = admit(raw, {
-        roomMeta,
-        rosterVersion: this.state.rosterVersion,
-        ownerPeerId: this.state.selfPeerId,
-        members: this.state.members,
-        banList: this.state.banList,
-        now: Date.now()
-      })
-
-      if ('reject' in decision) {
-        connection.send(createEnvelope('JOIN_REJECT', decision.reject, doorPeerId, Date.now()))
-        closeSoon()
-        return
-      }
-
-      // Identidade cruzada: o memberPeerId declarado tem que ser o peerId REAL
-      // da conexao de admissao, senao o candidato poderia se passar por outro.
-      if (decision.member.peerId !== connection.peer) {
-        connection.send(
-          createEnvelope('JOIN_REJECT', { reason: 'invalid_payload' }, doorPeerId, Date.now())
-        )
-        closeSoon()
-        return
-      }
-
-      connection.send(createEnvelope('JOIN_ACCEPT', decision.accept, doorPeerId, Date.now()))
-      this.dispatch({
-        kind: 'OWNER_ADMIT',
-        member: decision.member,
-        members: decision.accept.members,
-        rosterVersion: decision.accept.rosterVersion,
-        now: Date.now()
-      })
-      this.reconnection.track(decision.member.peerId)
-      this.mediaHooks.onMemberJoined(decision.member.peerId)
-      closeSoon()
+      void hashRejoinProofs(proofs).then((hashes) =>
+        this.answerJoinRequest(connection, raw, closeSoon, hashes)
+      )
     })
 
     connection.on('close', () => {
@@ -987,6 +976,71 @@ export class Session {
       disposeIce()
       markDone()
     })
+  }
+
+  /**
+   * Decide e responde um JOIN_REQUEST no canal de admissao. Com provas de
+   * reentrada (Feature 7.2) roda DEPOIS do sha256: o estado e lido aqui, apos a
+   * espera, e o `admit` segue sincrono e puro.
+   */
+  private answerJoinRequest(
+    connection: DataConnection,
+    raw: unknown,
+    closeSoon: () => void,
+    rejoinHashesOfRequest: Array<{ previousPeerId: string; hash: string | null }>
+  ): void {
+    const roomMeta = this.state.roomMeta
+    if (!isOwner(this.state) || !roomMeta) {
+      connection.close()
+      return
+    }
+
+    // O candidato valida a resposta contra o peerId do DOOR, que e o peer ao
+    // qual ELE se conectou (matriz 5c), nao contra o member peer do dono.
+    const doorPeerId = toPeerId(roomMeta.code)
+
+    const decision = admit(raw, {
+      roomMeta,
+      rosterVersion: this.state.rosterVersion,
+      ownerPeerId: this.state.selfPeerId,
+      members: this.state.members,
+      banList: this.state.banList,
+      now: Date.now(),
+      rejoinHashesOfRequest
+    })
+
+    if ('reject' in decision) {
+      connection.send(createEnvelope('JOIN_REJECT', decision.reject, doorPeerId, Date.now()))
+      closeSoon()
+      return
+    }
+
+    // Identidade cruzada: o memberPeerId declarado tem que ser o peerId REAL
+    // da conexao de admissao, senao o candidato poderia se passar por outro.
+    if (decision.member.peerId !== connection.peer) {
+      connection.send(
+        createEnvelope('JOIN_REJECT', { reason: 'invalid_payload' }, doorPeerId, Date.now())
+      )
+      closeSoon()
+      return
+    }
+
+    connection.send(createEnvelope('JOIN_ACCEPT', decision.accept, doorPeerId, Date.now()))
+    // Com substituicao, o `dispatch` ja solta o fantasma: o diff de membros
+    // chama `onMemberLeft` e o efeito `closeConnection` faz o `untrack`.
+    this.dispatch({
+      kind: 'OWNER_ADMIT',
+      member: decision.member,
+      members: decision.accept.members,
+      rosterVersion: decision.accept.rosterVersion,
+      ...(decision.replacedPeerId !== undefined
+        ? { replacedPeerId: decision.replacedPeerId }
+        : {}),
+      now: Date.now()
+    })
+    this.reconnection.track(decision.member.peerId)
+    this.mediaHooks.onMemberJoined(decision.member.peerId)
+    closeSoon()
   }
 
   // --- mesh ----------------------------------------------------------------
