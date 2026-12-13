@@ -2638,3 +2638,190 @@ function codecFirstPattern(codec: VideoCodecId): RegExp {
   const payload = { VP9: '98', H264: '102', AV1: '45', VP8: '96' }[codec]
   return new RegExp(`m=video 9 UDP/TLS/RTP/SAVPF ${payload} `)
 }
+
+// --- A18: o celular paga primeiro (Feature 8.3) -----------------------------
+
+describe('media-manager / A18 o celular paga primeiro (AC-A19, exemplo 2.4.5)', () => {
+  beforeEach(() => {
+    codecStub.forceVp8 = false
+    codecStub.listeners.clear()
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  async function ladderHarness() {
+    stubCapture()
+    codecStub.encodeCandidates = ['AV1', 'VP9', 'VP8']
+    const harness = codecHarness(
+      withMobiles(
+        codecState({
+          members: ['pc1', 'pc2', 'cel'],
+          decodeCapabilities: {
+            pc1: ['AV1', 'VP9', 'VP8'],
+            pc2: ['AV1', 'VP9', 'VP8'],
+            cel: ['VP8']
+          }
+        }),
+        ['cel']
+      )
+    )
+    const local = await harness.manager.startTransmission({
+      ...CODEC_START_OPTIONS,
+      presetId: 'p1080_60'
+    })
+    harness.setState({ ...harness.state(), watching: { cel: local.txId } })
+    harness.manager.onWatchingChanged('cel', local.txId)
+    vi.advanceTimersByTime(300)
+    const codecChanges = vi.spyOn(
+      harness.manager as unknown as { applyCodecChange: (...args: unknown[]) => boolean },
+      'applyCodecChange'
+    )
+    return { harness, local, codecChanges }
+  }
+
+  function encodingOf(dial: CodecDial | undefined): Record<string, unknown> {
+    const connection = dial?.call.peerConnection as unknown as FakeSenderConnection
+    const encodings = connection.videoSender.parameters['encodings'] as Record<string, unknown>[]
+    return encodings[0] ?? {}
+  }
+
+  function mediaCutsTo(harness: CodecHarness, peerId: string): number {
+    return harness.sent.filter(
+      (sent) => sent.peerId === peerId && sent.message.type === 'MEDIA_CUT'
+    ).length
+  }
+
+  it('ticks 1-28: nivel 1 no 7, nivel 2 no 14, corte no 21, AV1 -> VP9 so no 28', async () => {
+    const { harness, local, codecChanges } = await ladderHarness()
+    const pcDials = (): number => dialsTo(harness, 'pc1').length + dialsTo(harness, 'pc2').length
+    expect(pcDials()).toBe(2)
+
+    for (let tick = 1; tick <= 28; tick += 1) {
+      const cut = mediaCutsTo(harness, 'cel') > 0
+      const peers = cut ? ['pc1', 'pc2'] : ['pc1', 'pc2', 'cel']
+      harness.manager.onOutboundVideoStats(outboundSample(peers, 'cpu', local.txId))
+      vi.advanceTimersByTime(3_000)
+
+      const cel = encodingOf(dialsTo(harness, 'cel')[0])
+      if (tick < 7) expect(cel['scaleResolutionDownBy']).toBe(1)
+      if (tick >= 7 && tick < 14) {
+        expect(cel).toMatchObject({
+          scaleResolutionDownBy: 1.5,
+          maxFramerate: 30,
+          maxBitrate: 2_500_000
+        })
+      }
+      if (tick >= 14) {
+        expect(cel).toMatchObject({
+          scaleResolutionDownBy: 2,
+          maxFramerate: 20,
+          maxBitrate: 1_200_000
+        })
+      }
+      expect(mediaCutsTo(harness, 'cel')).toBe(tick >= 21 ? 1 : 0)
+      expect(dialsTo(harness, 'cel')[0]?.call.closed).toBe(tick >= 21)
+      // PCs intactos ate o tick 28: preset puro, sem redial, sem troca de codec.
+      if (tick < 28) {
+        expect(codecChanges).not.toHaveBeenCalled()
+        expect(local.videoCodec).toBe('AV1')
+        expect(pcDials()).toBe(2)
+        const pc = encodingOf(dialsTo(harness, 'pc1')[0])
+        expect(pc).toMatchObject({ maxFramerate: 60, maxBitrate: 6_000_000 })
+        expect(pc['scaleResolutionDownBy']).toBeUndefined()
+      }
+    }
+
+    expect(codecChanges).toHaveBeenCalledTimes(1)
+    expect(local.videoCodec).toBe('VP9')
+    expect(pcDials()).toBe(4)
+    expect(harness.sent.filter((sent) => sent.message.type === 'MEDIA_CUT')).toEqual([
+      {
+        peerId: 'cel',
+        message: { type: 'MEDIA_CUT', payload: { txId: local.txId, reason: 'sender_cpu' } }
+      }
+    ])
+    harness.manager.teardown()
+  })
+
+  it('amostra sem cpu no meio zera a sequencia (anti-flapping)', async () => {
+    const { harness, local } = await ladderHarness()
+    const feed = (reason: string | null, count: number): void => {
+      for (let index = 0; index < count; index += 1) {
+        harness.manager.onOutboundVideoStats(
+          outboundSample(['pc1', 'pc2', 'cel'], reason, local.txId)
+        )
+        vi.advanceTimersByTime(3_000)
+      }
+    }
+    feed('cpu', 6)
+    feed(null, 1)
+    feed('cpu', 3)
+    expect(encodingOf(dialsTo(harness, 'cel')[0])['scaleResolutionDownBy']).toBe(1)
+    feed('cpu', 1)
+    expect(encodingOf(dialsTo(harness, 'cel')[0])['scaleResolutionDownBy']).toBe(1.5)
+    harness.manager.teardown()
+  })
+
+  it('volta do cortado: com cpu reafirma o corte; com 3 amostras limpas chama no nivel 2', async () => {
+    const { harness, local } = await ladderHarness()
+    for (let tick = 1; tick <= 21; tick += 1) {
+      harness.manager.onOutboundVideoStats(outboundSample(['pc1', 'pc2', 'cel'], 'cpu', local.txId))
+      vi.advanceTimersByTime(3_000)
+    }
+    expect(mediaCutsTo(harness, 'cel')).toBe(1)
+
+    // "Tentar de novo" logo apos o corte: ainda sem 3 amostras limpas.
+    harness.manager.onOutboundVideoStats(outboundSample(['pc1', 'pc2'], null, local.txId))
+    harness.manager.onWatchingChanged('cel', null)
+    harness.manager.onWatchingChanged('cel', local.txId)
+    expect(mediaCutsTo(harness, 'cel')).toBe(2)
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+    // Pull do cortado tambem passa pela regra: recusado sem resposta.
+    const pull = new FakeCall('cel', { txId: local.txId, pull: true }, new FakeSenderConnection())
+    harness.manager.onIncomingCall(pull as unknown as MediaConnection)
+    expect(pull.answered).toBe(false)
+    expect(mediaCutsTo(harness, 'cel')).toBe(3)
+    // Reconexao do par nao fura o corte.
+    harness.manager.onPeerRecovered('cel')
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+
+    for (let index = 0; index < 2; index += 1) {
+      harness.manager.onOutboundVideoStats(outboundSample(['pc1', 'pc2'], null, local.txId))
+    }
+    harness.manager.onWatchingChanged('cel', null)
+    harness.manager.onWatchingChanged('cel', local.txId)
+    expect(dialsTo(harness, 'cel')).toHaveLength(2)
+    vi.advanceTimersByTime(300)
+    expect(encodingOf(dialsTo(harness, 'cel')[1])).toMatchObject({
+      scaleResolutionDownBy: 2,
+      maxFramerate: 20,
+      maxBitrate: 1_200_000
+    })
+    harness.manager.teardown()
+  })
+
+  it('sem celular na sala: o rebaixamento dos PCs segue o fluxo de hoje (tick 7)', async () => {
+    stubCapture()
+    codecStub.encodeCandidates = ['AV1', 'VP9', 'VP8']
+    const harness = codecHarness(
+      codecState({
+        members: ['pc1', 'pc2'],
+        decodeCapabilities: { pc1: ['AV1', 'VP9', 'VP8'], pc2: ['AV1', 'VP9', 'VP8'] }
+      })
+    )
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+    for (let tick = 1; tick <= 7; tick += 1) {
+      harness.manager.onOutboundVideoStats(outboundSample(['pc1', 'pc2'], 'cpu', local.txId))
+      expect(local.videoCodec).toBe(tick < 7 ? 'AV1' : 'VP9')
+    }
+    expect(harness.sent.some((sent) => sent.message.type === 'MEDIA_CUT')).toBe(false)
+    harness.manager.teardown()
+  })
+})

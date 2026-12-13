@@ -19,6 +19,8 @@ import {
   ICE_ATTACH_MAX_ATTEMPTS,
   ICE_ATTACH_RETRY_INTERVAL_MS,
   MEDIA_STALL_TIMEOUT_MS,
+  MOBILE_COPY_LEVELS,
+  MOBILE_RECALL_CLEAR_SAMPLES,
   OUTGOING_ANSWER_TIMEOUT_MS,
   PULL_ANSWER_TIMEOUT_MS
 } from '@shared/config'
@@ -200,6 +202,8 @@ interface OutgoingCall {
   answerTimer: ReturnType<typeof setTimeout> | null
   /** D7: codec desta copia (celular: o dele, CONGELADO; PC: o da sala). */
   codec: VideoCodecId
+  /** A18: degrau da copia do celular; `null` em copia de PC (preset puro). */
+  mobileLevel: number | null
 }
 
 /**
@@ -252,6 +256,12 @@ export class MediaManager implements MediaHooks {
   private samplesSinceCodecChange = 0
   /** Rebaixamentos por CPU nesta transmissao (teto CODEC_MAX_DOWNGRADES). */
   private downgrades = 0
+  /** A18: degrau atual das copias mobile desta transmissao (0..2). */
+  private mobileLevel = 0
+  /** A18: celulares cortados por CPU nesta transmissao. */
+  private readonly mobileCut = new Set<string>()
+  /** A18/RF-A47: amostras consecutivas SEM cpu (volta do celular cortado). */
+  private nonCpuStreak = 0
   private readonly pendingCalls: PendingCall[] = []
   private pendingTimer: ReturnType<typeof setInterval> | null = null
   private readonly streamsListeners = new Set<StreamsListener>()
@@ -338,7 +348,43 @@ export class MediaManager implements MediaHooks {
     const transmission = this.local
     if (!transmission) return false
     if (!this.isMobileReceiver(peerId)) return true
+    // A18: celular cortado so volta pela regra de volta (RF-A47).
+    if (this.mobileCut.has(peerId)) return false
     return this.session.getState().watching[peerId] === transmission.txId
+  }
+
+  /** A18: transmissao nova (ou fim/saida) zera a escada do celular. */
+  private resetMobileLadder(): void {
+    this.mobileLevel = 0
+    this.mobileCut.clear()
+    this.nonCpuStreak = 0
+  }
+
+  /**
+   * RF-A47: celular cortado pediu de novo (watch ou pull). Volta so se as
+   * ultimas `MOBILE_RECALL_CLEAR_SAMPLES` amostras nao tiveram cpu; senao o
+   * corte e reafirmado. Devolve `true` quando a volta foi liberada.
+   */
+  private allowCutReturn(peerId: string): boolean {
+    const transmission = this.local
+    if (!transmission) return false
+    if (this.nonCpuStreak >= MOBILE_RECALL_CLEAR_SAMPLES) {
+      this.mobileCut.delete(peerId)
+      // Volta no menor degrau e nao sobe mais nesta transmissao.
+      this.mobileLevel = MOBILE_COPY_LEVELS.length - 1
+      return true
+    }
+    this.sendMediaCut(peerId)
+    return false
+  }
+
+  private sendMediaCut(peerId: string): void {
+    const transmission = this.local
+    if (!transmission) return
+    this.session.sendTo(peerId, {
+      type: 'MEDIA_CUT',
+      payload: { txId: transmission.txId, reason: 'sender_cpu' }
+    })
   }
 
   // --- escolha de codec ----------------------------------------------------
@@ -511,6 +557,7 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
 
     const preset = PRESETS[options.presetId]
     // A sonda de codificacao depende do preset escolhido e e aguardada: quem
@@ -657,6 +704,7 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
 
     for (const outgoing of this.outgoingCalls.values()) this.disposeOutgoing(outgoing)
     this.outgoingCalls.clear()
@@ -779,7 +827,8 @@ export class MediaManager implements MediaHooks {
           () => this.expireUnanswered(peerId, call),
           OUTGOING_ANSWER_TIMEOUT_MS
         ),
-        codec
+        codec,
+        mobileLevel: mobile ? this.mobileLevel : null
       })
       call.on('close', () => {
         if (this.outgoingCalls.get(peerId)?.call === call) this.closeOutgoing(peerId)
@@ -787,7 +836,7 @@ export class MediaManager implements MediaHooks {
       call.on('error', (error) => {
         console.warn(`[media] erro na chamada para ${peerId}:`, error)
       })
-      this.applySenderParameters(call, transmission.presetId)
+      this.applySenderParameters(call, transmission.presetId, mobile ? this.mobileLevel : null)
     } catch (error) {
       console.warn(`[media] nao foi possivel chamar ${peerId}:`, error)
     }
@@ -830,38 +879,71 @@ export class MediaManager implements MediaHooks {
    * RF-24: parametros IDENTICOS em todos os senders. Os transceivers so existem
    * depois que a oferta e criada, entao a aplicacao e retentada por alguns ticks.
    */
-  private applySenderParameters(call: MediaConnection, presetId: PresetId): void {
-    const preset = PRESETS[presetId]
+  private applySenderParameters(
+    call: MediaConnection,
+    presetId: PresetId,
+    level: number | null = null
+  ): void {
     let attempts = 0
 
     const apply = (): void => {
       attempts += 1
-      const connection = call.peerConnection
-      const senders = connection ? connection.getSenders() : []
-      const videoSender = senders.find((sender) => sender.track?.kind === 'video')
-
-      if (!videoSender) {
-        if (attempts < 20) setTimeout(apply, 250)
-        return
-      }
-
-      const parameters = videoSender.getParameters()
-      if (!parameters.encodings || parameters.encodings.length === 0) {
-        parameters.encodings = [{}]
-      }
-      for (const encoding of parameters.encodings) {
-        encoding.maxBitrate = preset.maxBitrate
-        encoding.maxFramerate = preset.frameRate
-      }
-      // Quem entra depois (membro novo, redial de rebaixamento) herda o modo
-      // nitidez corrente sem que ninguem precise reaplicar nada.
-      parameters.degradationPreference = this.sharpness ? 'maintain-resolution' : 'maintain-framerate'
-      videoSender.setParameters(parameters).catch((error: unknown) => {
-        console.warn('[media] falha ao aplicar parametros do sender:', error)
-      })
+      if (this.writeSenderParameters(call, presetId, level)) return
+      if (attempts < 20) setTimeout(apply, 250)
     }
 
     setTimeout(apply, 250)
+  }
+
+  /**
+   * Escreve os parametros no sender de video; `false` se ele ainda nao existe.
+   * `level` (A18, so copia de celular): degrau de `MOBILE_COPY_LEVELS`.
+   */
+  private writeSenderParameters(
+    call: MediaConnection,
+    presetId: PresetId,
+    level: number | null
+  ): boolean {
+    const preset = PRESETS[presetId]
+    const connection = call.peerConnection
+    const senders = connection ? connection.getSenders() : []
+    const videoSender = senders.find((sender) => sender.track?.kind === 'video')
+    if (!videoSender) return false
+
+    const parameters = videoSender.getParameters()
+    if (!parameters.encodings || parameters.encodings.length === 0) {
+      parameters.encodings = [{}]
+    }
+    const step = level === null ? null : MOBILE_COPY_LEVELS[level]
+    for (const encoding of parameters.encodings) {
+      encoding.maxBitrate = preset.maxBitrate
+      encoding.maxFramerate = preset.frameRate
+      if (step) {
+        encoding.scaleResolutionDownBy = step.scaleResolutionDownBy
+        encoding.maxFramerate = Math.min(preset.frameRate, step.maxFramerateCap)
+        encoding.maxBitrate = Math.min(preset.maxBitrate, step.maxBitrateCap)
+      }
+    }
+    // Quem entra depois (membro novo, redial de rebaixamento) herda o modo
+    // nitidez corrente sem que ninguem precise reaplicar nada.
+    parameters.degradationPreference = this.sharpness ? 'maintain-resolution' : 'maintain-framerate'
+    videoSender.setParameters(parameters).catch((error: unknown) => {
+      console.warn('[media] falha ao aplicar parametros do sender:', error)
+    })
+    return true
+  }
+
+  /** A18: reaplica o degrau em todas as copias mobile ativas (sem renegociar). */
+  private applyMobileLevel(level: number): void {
+    const transmission = this.local
+    if (!transmission) return
+    for (const outgoing of this.outgoingCalls.values()) {
+      if (outgoing.mobileLevel === null) continue
+      outgoing.mobileLevel = level
+      if (!this.writeSenderParameters(outgoing.call, transmission.presetId, level)) {
+        this.applySenderParameters(outgoing.call, transmission.presetId, level)
+      }
+    }
   }
 
   // --- ganchos da sessao (MediaHooks) --------------------------------------
@@ -929,7 +1011,9 @@ export class MediaManager implements MediaHooks {
     if (!transmission || !this.isMobileReceiver(peerId)) return
     const hasCall = this.outgoingCalls.has(peerId)
     if (txId === transmission.txId) {
-      if (!hasCall) this.callPeer(peerId)
+      if (hasCall) return
+      if (this.mobileCut.has(peerId) && !this.allowCutReturn(peerId)) return
+      this.callPeer(peerId)
       return
     }
     if (hasCall) this.closeOutgoing(peerId)
@@ -1170,8 +1254,14 @@ export class MediaManager implements MediaHooks {
     }
 
     const peerId = call.peer
+    // A18/RF-A47: celular cortado puxando de volta passa pela regra de volta.
+    if (this.mobileCut.has(peerId) && !this.allowCutReturn(peerId)) {
+      call.close()
+      return
+    }
     console.info(`[media] ${peerId} puxou a transmissao ${txId}; respondendo pela outra direcao`)
     const codec = this.codecForReceiver(peerId)
+    const mobileLevel = this.isMobileReceiver(peerId) ? this.mobileLevel : null
     // A chamada antiga para este par morreu: a nova toma o lugar dela.
     this.closeOutgoing(peerId)
     this.outgoingCalls.set(peerId, {
@@ -1179,7 +1269,8 @@ export class MediaManager implements MediaHooks {
       disposeIce: observePeerJsIce(call, `media-pull-in:${shortPeerId(peerId)}`),
       // Atendida aqui mesmo: sem prazo de atendimento.
       answerTimer: null,
-      codec
+      codec,
+      mobileLevel
     })
     // A oferta da reversa tem m-line de video E de audio: vai a transmissao
     // inteira. Sem audio na captura (hasAudio false) o m-line de audio fica
@@ -1196,7 +1287,7 @@ export class MediaManager implements MediaHooks {
     call.on('error', (error) => {
       console.warn(`[media] erro na chamada puxada por ${peerId}:`, error)
     })
-    this.applySenderParameters(call, transmission.presetId)
+    this.applySenderParameters(call, transmission.presetId, mobileLevel)
   }
 
   /** Encerra a chamada reversa de um txId e solta a stream ficticia dela. */
@@ -1378,17 +1469,45 @@ export class MediaManager implements MediaHooks {
     // (a troca zerou os contadores do watcher de cpu).
     if (this.reviewRoomCodec(now)) return
 
-    // Aquecimento: o arranque do encoder produz 'cpu' transitorio.
-    if (this.samplesSinceCodecChange <= CODEC_CPU_WARMUP_SAMPLES) return
-
     let cpuLimited = false
     for (const entry of stats.values()) {
       if (entry.qualityLimitationReason === 'cpu') cpuLimited = true
     }
+    // RF-A47: contado ANTES do aquecimento, para a volta do celular cortado
+    // enxergar as amostras logo depois do corte (que reinicia o aquecimento).
+    this.nonCpuStreak = cpuLimited ? 0 : this.nonCpuStreak + 1
+
+    // Aquecimento: o arranque do encoder produz 'cpu' transitorio.
+    if (this.samplesSinceCodecChange <= CODEC_CPU_WARMUP_SAMPLES) return
+
     // Uma amostra que NAO e de cpu zera a contagem: esse e o anti-flapping.
     this.cpuStreak = cpuLimited ? this.cpuStreak + 1 : 0
 
     if (this.cpuStreak < CODEC_CPU_PERSISTENT_SAMPLES) return
+
+    // A18: com copia de celular ativa, o celular paga primeiro (degrau 1, 2,
+    // corte); so sem copia mobile segue o rebaixamento dos PCs (RF-A46).
+    const mobilePeers = [...this.outgoingCalls.entries()]
+      .filter(([, outgoing]) => outgoing.mobileLevel !== null)
+      .map(([peerId]) => peerId)
+    if (mobilePeers.length > 0) {
+      if (this.mobileLevel < MOBILE_COPY_LEVELS.length - 1) {
+        this.mobileLevel += 1
+        console.info(`[codec] cpu apertada: copia do celular nivel ${this.mobileLevel}`)
+        this.applyMobileLevel(this.mobileLevel)
+      } else {
+        console.info('[codec] cpu apertada: celular cortado')
+        for (const peerId of mobilePeers) {
+          this.closeOutgoing(peerId)
+          this.mobileCut.add(peerId)
+          this.sendMediaCut(peerId)
+        }
+      }
+      this.cpuStreak = 0
+      this.samplesSinceCodecChange = 0
+      return
+    }
+
     if (this.downgrades >= CODEC_MAX_DOWNGRADES) return
 
     const next = nextLowerCodec(
@@ -1446,6 +1565,7 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
     if (this.local) {
       this.local.stream.getTracks().forEach((track) => track.stop())
       this.local.stopAudioExclusion?.()

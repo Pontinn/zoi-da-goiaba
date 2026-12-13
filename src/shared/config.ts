@@ -127,6 +127,24 @@ export const QUALITY_BAD_MIN_PACKET_LOSS = 0.05
 export const CODEC_CPU_WARMUP_SAMPLES = 3
 /** Amostras CONSECUTIVAS de 'cpu' que configuram saturacao persistente (12s). */
 export const CODEC_CPU_PERSISTENT_SAMPLES = 4
+/**
+ * A18 "o celular paga primeiro": degraus da copia mobile sob CPU apertada no
+ * transmissor (todas as copias mobile juntas). Nivel 0 = parametros do preset.
+ * `maxFramerate`/`maxBitrate` finais = min(preset, teto).
+ */
+export const MOBILE_COPY_LEVELS: readonly {
+  scaleResolutionDownBy: number
+  maxFramerateCap: number
+  maxBitrateCap: number
+}[] = [
+  { scaleResolutionDownBy: 1, maxFramerateCap: Infinity, maxBitrateCap: Infinity },
+  { scaleResolutionDownBy: 1.5, maxFramerateCap: 30, maxBitrateCap: 2_500_000 },
+  { scaleResolutionDownBy: 2, maxFramerateCap: 20, maxBitrateCap: 1_200_000 }
+]
+/** Amostras SEM cpu (9 s) exigidas para chamar de novo um celular cortado (RF-A47). */
+export const MOBILE_RECALL_CLEAR_SAMPLES = 3
+/** RNF-03: janela de estabilidade de uma troca de transmissao no celular. */
+export const MOBILE_SWITCH_SETTLE_MS = 3_000
 /** Teto de rebaixamentos por CPU numa mesma transmissao (evita cadeia de redials). */
 export const CODEC_MAX_DOWNGRADES = 2
 /** Cadencia do log periodico de codec por conexao (5 amostras = 15s). */
