@@ -128,6 +128,13 @@ Confirmadas pelo Pontin em 2026-12-13 (questoes da PRD e do review da PRD, respo
 - A18: CPU apertada no transmissor por causa da copia do celular: O CELULAR PAGA PRIMEIRO. A copia do celular cai de qualidade antes; em ultimo caso o celular para de receber e ve um aviso. Os PCs so sao rebaixados se o aperto continuar mesmo sem o celular (comportamento de hoje). Exemplo: host + 2 PCs em AV1 + 1 celular; CPU do host aperta -> primeiro baixa a copia do celular; se ainda apertar, o celular e cortado com aviso; so se continuar apertado os PCs rebaixam como hoje.
 - A19: o mudo do celular NAO e lembrado entre sessoes: e so o botao do player. Toda entrada em sala comeca com som (D13). "Configuracoes" do celular = apelido (A6 ajustada).
 
+Confirmadas pelo Pontin em 2026-12-13 (questoes da SPEC, respostas "recomendado" em todas):
+- A20: o APK e assinado com CHAVE PROPRIA, criada uma vez pelo Pontin (com guia do Claudao) e guardada FORA do repositorio. Toda versao futura atualiza por cima sem desinstalar. Risco aceito: se a chave se perder, os amigos precisam desinstalar e reinstalar.
+- A21: a tela do celular fica ACORDADA so enquanto ha video tocando (assistindo). Fora do player vale o tempo de tela do aparelho.
+- A22: se a sala tiver algum PC em versao antiga (sem suporte a celular), o celular RECUSA entrar e mostra um aviso dizendo que alguem na sala precisa atualizar o app de PC.
+- A23: se o Android matar o app em segundo plano e ele for reaberto em ATE 2 MINUTOS (120 s), volta sozinho para a mesma sala. Depois disso abre na tela de digitar o codigo. Exemplo: morto as 20:00:00, reaberto as 20:01:30 -> reentra; reaberto as 20:03:00 -> tela de codigo.
+- A24 (decisao autonoma do Claudao pela diretriz de UX, 2026-12-13; o Pontin pode vetar no gate da SPEC): depois de uma reentrada automatica, o celular VOLTA A ASSISTIR a mesma transmissao que estava assistindo, se ela ainda estiver ativa; se nao estiver, cai na lista da sala.
+
 ## 12. Pontos em aberto (lista viva)
 
 - P5: RESOLVIDO (A2): conta no limite.
