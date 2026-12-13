@@ -70,6 +70,11 @@ export class Mesh {
       .map(([peerId]) => peerId)
   }
 
+  /** Todos os pares com entrada no mesh (abertos ou ainda negociando). */
+  get knownPeerIds(): string[] {
+    return [...this.entries.keys()]
+  }
+
   isOpen(peerId: string): boolean {
     const entry = this.entries.get(peerId)
     return entry !== undefined && entry.active !== null

@@ -160,6 +160,20 @@ Execucao de 2026-12-13 16:31-16:42 (sem nenhum conserto no app), valores acomoda
 
 Nenhum item foi declarado causa do sintoma de campo.
 
+#### S1 depois do conserto (Feature 5.1, sessao 3)
+
+Conserto minimo: `handlePeerUnavailable` (session.ts), quando o peerId do erro nao e do roster, fecha o link do mesh para aquele peerId SE ele nunca abriu (`closeUnreachableLinks`; link aberto nunca e fechado, RF-B14; membro do roster segue o caminho de sempre, `markGone`). Unit em `session.test.ts` (falha sem o conserto, conferido). Mesmo cenario `S1:` (10 discagens por repeticao, 3 repeticoes), execucao de 2026-12-13 17:11, sem retry (udp / rtcAlive / wsAlive):
+
+| Rep | base | apos 10 discagens |
+|---|---|---|
+| 1 | 5/1/1 | 5/1/1 |
+| 2 | 5/1/1 | 4/1/1 |
+| 3 | 4/1/1 | 4/1/1 |
+
+- Veredito pela mesma regra: NAO acumula (0/3 acima da base). Antes: +10 PCs e +39/40 UDP por repeticao.
+- S2, S3 e S4 nao acumularam na M3: sem conserto, pela regra.
+- O portao D19 (re-medicao completa da 5.1) NAO foi rodado nesta sessao.
+
 ### Depois dos consertos (sessao 2, 2026-12-13) - qual conserto moveu o churn
 
 Churn re-rodado com `ZOI_E2E_LEAK_CYCLES=3` (3 rodadas, mesmo roteiro da linha de base) depois de CADA conserto, sem retry. Valores acomodados ao fim de cada rodada (udp / rtcAlive / wsAlive):

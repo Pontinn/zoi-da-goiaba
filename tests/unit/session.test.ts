@@ -654,3 +654,85 @@ describe('session / entrar ou criar que falha desmonta tudo (C4)', () => {
     expect(destroy).not.toHaveBeenCalled()
   })
 })
+
+describe('session / discagem para peerId inexistente (S1)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function activeSession(): Promise<{
+    session: Session
+    members: Map<string, FakeConnection>
+    owner: FakeConnection
+  }> {
+    const { session, doors, members } = makeSession()
+    const promise = session.joinRoom(CODE)
+    await vi.advanceTimersByTimeAsync(1)
+    doors[0]?.emit('open')
+    doors[0]?.emit('data', createEnvelope('JOIN_ACCEPT', acceptPayload(), DOOR_ID, 0))
+    await promise
+    const owner = members.get('dono')
+    if (!owner) throw new Error('a sessao deveria ter discado para o dono')
+    owner.open = true
+    owner.emit('open')
+    return { session, members, owner }
+  }
+
+  function peerUnavailable(session: Session, peerId: string): void {
+    ;(session as unknown as { handlePeerUnavailable(message: string): void }).handlePeerUnavailable(
+      `Could not connect to peer ${peerId}`
+    )
+  }
+
+  function meshHas(session: Session, peerId: string): boolean {
+    return (session as unknown as { mesh: { has(peerId: string): boolean } }).mesh.has(peerId)
+  }
+
+  it('fecha a DataConnection que nunca abriu quando a sinalizacao diz que o par nao existe', async () => {
+    const { session, members } = await activeSession()
+    expect(session.debugDial('zoi-missing-1')).toBe(true)
+    const dialed = members.get('zoi-missing-1')
+    expect(dialed?.closed).toBe(false)
+    expect(meshHas(session, 'zoi-missing-1')).toBe(true)
+
+    peerUnavailable(session, 'zoi-missing-1')
+
+    expect(dialed?.closed).toBe(true)
+    expect(meshHas(session, 'zoi-missing-1')).toBe(false)
+    session.teardown()
+  })
+
+  it('peer-unavailable de outro peerId nao fecha a discagem em andamento', async () => {
+    const { session, members } = await activeSession()
+    session.debugDial('zoi-missing-2')
+
+    peerUnavailable(session, 'zoi-missing-outro')
+
+    expect(members.get('zoi-missing-2')?.closed).toBe(false)
+    expect(meshHas(session, 'zoi-missing-2')).toBe(true)
+    session.teardown()
+  })
+
+  it('link ABERTO nunca e fechado por peer-unavailable (RF-B14)', async () => {
+    const { session, owner } = await activeSession()
+    // Estranho com canal aberto: o canal aberto prova que o par esta vivo.
+    const stranger = new FakeConnection('estranho-vivo')
+    ;(
+      session as unknown as { handleIncomingMeshConnection(connection: unknown): void }
+    ).handleIncomingMeshConnection(stranger)
+    stranger.open = true
+    stranger.emit('open')
+
+    peerUnavailable(session, 'estranho-vivo')
+    // Membro do roster segue o caminho de sempre (queda), sem fechar o link aqui.
+    peerUnavailable(session, 'dono')
+
+    expect(stranger.closed).toBe(false)
+    expect(owner.closed).toBe(false)
+    session.teardown()
+  })
+})

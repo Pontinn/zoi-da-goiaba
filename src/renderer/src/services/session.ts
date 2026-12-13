@@ -977,8 +977,27 @@ export class Session {
     const target = this.state.members.find(
       (member) => member.peerId !== this.state.selfPeerId && message.includes(member.peerId)
     )
-    if (!target) return
+    if (!target) {
+      this.closeUnreachableLinks(message)
+      return
+    }
     this.reconnection.markGone(target.peerId)
+  }
+
+  /**
+   * S1: discagem do mesh para um peerId que NAO e do roster e que a sinalizacao
+   * diz nao existir. O PeerJS nao fecha a DataConnection sozinho, e cada uma
+   * segurava 1 RTCPeerConnection e ~4 UDP para sempre (medido na M3). So fecha
+   * link que nunca abriu: um canal aberto e prova de par vivo (RF-B14).
+   */
+  private closeUnreachableLinks(message: string): void {
+    for (const peerId of this.mesh.knownPeerIds) {
+      if (peerId === this.state.selfPeerId || !message.includes(peerId)) continue
+      if (this.mesh.isOpen(peerId)) continue
+      if (this.state.members.some((member) => member.peerId === peerId)) continue
+      this.reconnection.untrack(peerId)
+      this.mesh.close(peerId)
+    }
   }
 
   private handleMeshMessage(from: string, message: ProtocolMessage): void {
