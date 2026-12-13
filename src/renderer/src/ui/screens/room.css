@@ -275,6 +275,13 @@
   color: var(--warning);
 }
 
+/* Indicador "no celular" (RF-A21): icone de 14 px na linha do nome. */
+.z-participant__phone {
+  display: inline-flex;
+  flex: none;
+  color: var(--text-secondary);
+}
+
 .z-participant__watching {
   display: inline-flex;
   align-items: center;

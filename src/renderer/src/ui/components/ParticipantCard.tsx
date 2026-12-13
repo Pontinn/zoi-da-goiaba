@@ -6,7 +6,7 @@ import type { PersonColor } from '@shared/person-colors'
 import type { PeerLinkStatus, QualitySample } from '../../core/room-state'
 import { ConnectionBars } from './ConnectionBars'
 import { IconButton } from './Button'
-import { BanIcon, CrownIcon, DotsIcon, EyeIcon, UserMinusIcon } from './icons'
+import { BanIcon, CrownIcon, DotsIcon, EyeIcon, PhoneIcon, UserMinusIcon } from './icons'
 
 export interface ParticipantCardProps {
   peerId: string
@@ -23,6 +23,8 @@ export interface ParticipantCardProps {
   quality: QualitySample | undefined
   qualityTick: number
   linkStatus: PeerLinkStatus | undefined
+  /** `RosterMember.clientKind === 'mobile'` (RF-A21). Ausente = PC. */
+  onPhone?: boolean
   onKick: (peerId: string) => void
   onBan: (peerId: string) => void
 }
@@ -39,6 +41,7 @@ export const ParticipantCard = memo(function ParticipantCard({
   quality,
   qualityTick,
   linkStatus,
+  onPhone = false,
   onKick,
   onBan
 }: ParticipantCardProps): JSX.Element {
@@ -78,6 +81,16 @@ export const ParticipantCard = memo(function ParticipantCard({
         <span className="z-participant__name">
           <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>{nickname}</span>
           {isSelf ? <span className="z-muted">(voce)</span> : null}
+          {onPhone ? (
+            <span
+              className="z-participant__phone"
+              aria-label="no celular"
+              title="no celular"
+              data-testid="participant-mobile"
+            >
+              <PhoneIcon size={14} />
+            </span>
+          ) : null}
           {isOwner ? (
             <span className="z-participant__crown" title="dono da sala">
               <CrownIcon size={13} />
