@@ -337,6 +337,11 @@ test.describe('sonda de portas (D19)', () => {
   test('entrada que falha (codigo inexistente e sala inalcancavel) volta ao base', async () => {
     test.setTimeout(25 * 60_000)
     const probed = await open('B', PROBED)
+    const home = await settledSnapshot(probed)
+    logPoint('entrada-falha', 'home-antes-do-warmup', home)
+    // warmUp (regra da M4): uma entrada falha descartada antes da base, para que
+    // o socket UDP persistente do primeiro uso ja exista na base.
+    await failJoins(probed, uniqueRoomCode('leak-warm'), 1)
     const base = await settledSnapshot(probed)
     logPoint('entrada-falha', 'base', base)
 
@@ -354,7 +359,7 @@ test.describe('sonda de portas (D19)', () => {
     const afterUnreachable = await settledSnapshot(probed)
     logPoint('entrada-falha', 'apos-inalcancavel', afterUnreachable)
 
-    writeSeries('failed-join', { base, afterMissing, afterUnreachable })
+    writeSeries('failed-join', { home, base, afterMissing, afterUnreachable })
     expectSameAs('apos codigo inexistente', afterMissing, base)
     expectSameAs('apos sala inalcancavel', afterUnreachable, base)
   })

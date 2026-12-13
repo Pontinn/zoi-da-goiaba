@@ -186,3 +186,14 @@ Churn re-rodado com `ZOI_E2E_LEAK_CYCLES=3` (3 rodadas, mesmo roteiro da linha d
 
 - wsAlive voltou ao base (antes do conserto: 1, o member peer ocioso). C4 confirmado no runtime.
 - udp ficou 1 acima da base e CONSTANTE (o mesmo 1 depois de 5 e de 10 falhas). Antes do conserto esse cenario lia udp 0 (com o member peer vivo). E o mesmo padrao da M1 (udp 1-2 persistente depois de subir e destruir member peers, sem nenhum PC) e do endpoint persistente da M4. A spec deste cenario mede a base na Home SEM warmUp; pela decisao da M4 a base deveria vir depois do primeiro uso. NAO aplicado aqui (seria mudar o criterio do cenario por conta propria): decisao do orquestrador. Por isso o "volta ao base" do Done when da 3.4 esta PARCIAL (wsAlive sim, udp +1 constante).
+
+Decisao do orquestrador (sessao 3): a regra da M4 vale para este cenario. A spec agora faz o `warmUp` (1 entrada falha em codigo inexistente, descartada) e mede a base DEPOIS dele; o criterio continua estrito (igualdade com a base nos buckets do criterio). Execucao de 2026-12-13 17:01-17:03, sem retry:
+
+| Ponto | udp | udpMdns | tcpSignaling | rtcAlive | wsAlive |
+|---|---|---|---|---|---|
+| Home antes do warmUp | 0 | 0 | 0 | 0 | 0 |
+| base (apos o warmUp) | 1 | 0 | 1 | 0 | 0 |
+| apos 5x codigo inexistente | 1 | 0 | 1 | 0 | 0 |
+| apos 5x sala inalcancavel | 1 | 0 | 1 | 0 | 0 |
+
+- Fato: depois do warmUp as duas series ficam IGUAIS a base em udp, tcpOther (0), rtcAlive e wsAlive. Cenario verde; 3.4 fechada.
