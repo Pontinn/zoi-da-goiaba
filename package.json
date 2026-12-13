@@ -29,6 +29,9 @@
     "pointer:probe": "node scripts/pointer-probe.mjs",
     "build:mobile": "node scripts/mobile-check-node.mjs && vite build --config vite.mobile.config.ts",
     "preview:mobile": "vite preview --config vite.mobile.config.ts --port 4780 --strictPort",
+    "cap:sync": "npm run build:mobile && npx cap sync android",
+    "apk": "node scripts/mobile-check-node.mjs --android && npm run cap:sync && cd android && .\\gradlew.bat assembleRelease",
+    "apk:debug": "node scripts/mobile-check-node.mjs --android && npm run cap:sync && cd android && .\\gradlew.bat assembleDebug",
     "dist": "electron-vite build && electron-builder --win --publish never",
     "postinstall": "electron-builder install-app-deps"
   },

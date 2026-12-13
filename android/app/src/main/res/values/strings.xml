@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Zoi da Goiaba</string>
+    <string name="title_activity_main">Zoi da Goiaba</string>
+    <string name="package_name">com.pontin.zoidagoiaba</string>
+    <string name="custom_url_scheme">com.pontin.zoidagoiaba</string>
+</resources>

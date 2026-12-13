@@ -187,6 +187,32 @@ npm run dist        # gera o instalador em release/
 
 Documentação detalhada em [docs/DESENVOLVIMENTO.md](docs/DESENVOLVIMENTO.md).
 
+### Celular
+
+O viewer Android sai do mesmo código (Capacitor 9). Requisitos extras: Node 24+,
+JDK 21 e Android SDK com a plataforma 37 (`sdkmanager "platforms;android-37.0"`),
+com `JAVA_HOME` e `ANDROID_HOME` definidas.
+
+```bash
+npm run build:mobile   # bundle do celular em out/mobile
+npm run apk:debug      # APK de teste (chave de debug) em android/app/build/outputs/apk/debug/
+npm run apk            # APK release, assinado com a sua chave
+```
+
+O `npm run apk` exige a sua chave de assinatura e falha sem ela (nunca assina
+release com a chave de debug). Crie a chave UMA vez, numa pasta FORA do repo:
+
+```bash
+keytool -genkeypair -v -keystore <pasta fora do repo>\zoi-release.jks -alias zoi -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Guarde a senha num gerenciador de senhas e faça cópia de segurança do `.jks`:
+sem ela não dá para atualizar o app já instalado nos celulares dos amigos sem
+desinstalar. Depois defina as variáveis de usuário do Windows (com `setx`):
+`ZOI_ANDROID_KEYSTORE_PATH`, `ZOI_ANDROID_KEYSTORE_PASSWORD`,
+`ZOI_ANDROID_KEY_ALIAS` e `ZOI_ANDROID_KEY_PASSWORD`. Para limpar artefatos do
+Android: `cd android && gradlew.bat clean`.
+
 ## Arquitetura em uma frase
 
 Electron com malha WebRTC de até 8 peers, estado da sala distribuído entre os
