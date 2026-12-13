@@ -2001,3 +2001,108 @@ describe('media-manager / prazo de atendimento da chamada de saida (C1, AC-B04/A
     expect(vi.getTimerCount()).toBe(before - 1)
   })
 })
+
+describe('media-manager / membro que saiu e rechamada so do roster (C1, C1b)', () => {
+  beforeEach(() => {
+    failureNotices.length = 0
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Transmissor "me" com chamadas de saida para os pares de `roster`. */
+  function transmittingTo(roster: string[]): {
+    manager: MediaManager
+    dialed: OutgoingRecord[]
+    setRoster: (next: string[]) => void
+  } {
+    const dialed: OutgoingRecord[] = []
+    let current = [...roster]
+    const session = {
+      getState: () => stateTransmittingLocally(),
+      notifyMediaFailure: () => {},
+      otherMemberPeerIds: () => [...current],
+      sendTo: () => {},
+      callPeer: (peerId: string, stream: unknown, metadata: OutgoingRecord['metadata']) => {
+        const fake = new FakeCall(peerId, metadata, new FakePeerConnection())
+        dialed.push({ peerId, stream: stream as FakeOutStream, metadata, call: fake })
+        return fake
+      }
+    } as unknown as Session
+    const manager = new MediaManager(session)
+    ;(manager as unknown as { local: unknown }).local = {
+      txId: 'tx9',
+      presetId: 'p720_30',
+      sourceId: 'screen:0',
+      sourceLabel: 'Tela 1',
+      sourceKind: 'screen',
+      hasAudio: false,
+      videoCodec: 'VP8',
+      stream: new FakeOutStream(['video'])
+    }
+    for (const peerId of roster) {
+      ;(manager as unknown as { callPeer(peerId: string): void }).callPeer(peerId)
+    }
+    return { manager, dialed, setRoster: (next) => (current = [...next]) }
+  }
+
+  function outgoingPeers(manager: MediaManager): string[] {
+    return [...(manager as unknown as { outgoingCalls: Map<string, unknown> }).outgoingCalls.keys()]
+  }
+
+  it('membro saiu -> 0 chamadas de saida para ele', () => {
+    const { manager, dialed, setRoster } = transmittingTo(['dono', 'outro'])
+    setRoster(['dono'])
+    manager.onMemberLeft('outro')
+    expect(outgoingPeers(manager)).toEqual(['dono'])
+    expect(dialed.find((record) => record.peerId === 'outro')?.call.closed).toBe(true)
+  })
+
+  it('membro saiu descarta a chamada pendente (sem TX_START) que veio dele', () => {
+    const { manager } = transmittingTo(['dono'])
+    const pending = new FakeCall('outro', { txId: 'tx-desconhecido' }, new FakePeerConnection())
+    ;(
+      manager as unknown as { pendingCalls: { call: FakeCall; receivedAt: number }[] }
+    ).pendingCalls.push({
+      call: pending,
+      receivedAt: Date.now()
+    })
+    manager.onMemberLeft('outro')
+    expect(pending.closed).toBe(true)
+    expect((manager as unknown as { pendingCalls: unknown[] }).pendingCalls).toHaveLength(0)
+  })
+
+  it('onMemberLeft repetido e idempotente', () => {
+    const { manager, setRoster } = transmittingTo(['dono', 'outro'])
+    setRoster(['dono'])
+    manager.onMemberLeft('outro')
+    manager.onMemberLeft('outro')
+    expect(outgoingPeers(manager)).toEqual(['dono'])
+  })
+
+  it('troca de codec com membro ausente nao cria chamada (C1b)', () => {
+    const { manager, dialed, setRoster } = transmittingTo(['dono', 'outro'])
+    setRoster(['dono'])
+    const before = dialed.length
+    const changed = (
+      manager as unknown as { applyCodecChange(next: string, reason: string): boolean }
+    ).applyCodecChange('VP9', 'teste')
+    expect(changed).toBe(true)
+    const redialed = dialed.slice(before).map((record) => record.peerId)
+    expect(redialed).toEqual(['dono'])
+    expect(outgoingPeers(manager)).toEqual(['dono'])
+    expect(dialed.find((record) => record.peerId === 'outro')?.call.closed).toBe(true)
+  })
+
+  it('par recuperado que ja saiu do roster nao e rechamado (C1b)', () => {
+    const { manager, dialed, setRoster } = transmittingTo(['dono'])
+    setRoster(['dono'])
+    const before = dialed.length
+    manager.onPeerRecovered('outro')
+    expect(dialed.length).toBe(before)
+    manager.onPeerRecovered('dono')
+    expect(dialed.length).toBe(before + 1)
+  })
+})

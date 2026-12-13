@@ -395,8 +395,13 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
 
-    // As chaves sao copiadas ANTES de iterar: `callPeer` mexe no mapa.
-    for (const peerId of [...this.outgoingCalls.keys()]) this.callPeer(peerId)
+    // As chaves sao copiadas ANTES de iterar: `callPeer` mexe no mapa. So quem
+    // AINDA esta no roster e rechamado (C1b); chave de quem saiu e fechada.
+    const roster = new Set(this.session.otherMemberPeerIds())
+    for (const peerId of [...this.outgoingCalls.keys()]) {
+      if (roster.has(peerId)) this.callPeer(peerId)
+      else this.closeOutgoing(peerId)
+    }
 
     // Reanuncio SILENCIOSO: sem ele o espectador ficaria preso no codec
     // ABANDONADO e uma chamada reversa dele ofertaria justamente o codec que
@@ -826,10 +831,31 @@ export class MediaManager implements MediaHooks {
     this.callPeer(peerId)
   }
 
-  /** Par voltou de reconexao: refaz a chamada de midia. */
+  /** Par voltou de reconexao: refaz a chamada de midia (so membro do roster, C1b). */
   onPeerRecovered(peerId: string): void {
     if (!this.local) return
+    if (!this.session.otherMemberPeerIds().includes(peerId)) return
     this.callPeer(peerId)
+  }
+
+  /**
+   * Membro saiu do roster (C1): fecha a chamada de saida para ele, descarta as
+   * chamadas recebidas dele que esperavam TX_START e o estado guardado por par.
+   */
+  onMemberLeft(peerId: string): void {
+    this.closeOutgoing(peerId)
+    for (let index = this.pendingCalls.length - 1; index >= 0; index -= 1) {
+      const pending = this.pendingCalls[index]
+      if (!pending || pending.call.peer !== peerId) continue
+      this.pendingCalls.splice(index, 1)
+      pending.call.close()
+    }
+    if (this.pendingCalls.length === 0 && this.pendingTimer !== null) {
+      clearInterval(this.pendingTimer)
+      this.pendingTimer = null
+    }
+    this.memberFirstSeenAt.delete(peerId)
+    this.codecLogState.delete(peerId)
   }
 
   /** Matriz 5c: so atende chamada de peer do roster com txId conhecido. */

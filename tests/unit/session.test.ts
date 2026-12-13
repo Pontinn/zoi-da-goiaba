@@ -560,3 +560,54 @@ describe('session / heartbeat PING-PONG (matriz 5c)', () => {
     session.teardown()
   })
 })
+
+describe('session / gancho de membro que saiu (C1)', () => {
+  it('avisa a midia de cada membro que saiu do roster, antes de notificar', () => {
+    const { session } = makeSession()
+    const base = (session as unknown as { state: Record<string, unknown> }).state
+    ;(session as unknown as { state: unknown }).state = {
+      ...base,
+      phase: 'active',
+      ownerPeerId: SELF,
+      selfPeerId: SELF,
+      rosterVersion: 3,
+      members: [
+        { peerId: SELF, installId: 'i-me', nickname: 'Eu', joinedAt: 1, isOwner: true },
+        { peerId: 'outro', installId: 'i-outro', nickname: 'Outro', joinedAt: 2, isOwner: false }
+      ]
+    }
+    const left: string[] = []
+    const membersAtLeft: number[] = []
+    session.setMediaHooks({
+      onMemberJoined: () => {},
+      onMemberLeft: (peerId: string) => {
+        left.push(peerId)
+        membersAtLeft.push(session.getState().members.length)
+      },
+      onPeerRecovered: () => {},
+      onIncomingCall: () => {},
+      dropRemote: () => {},
+      stopLocal: () => {},
+      inboundEntries: () => [],
+      outboundEntries: () => [],
+      onOutboundVideoStats: () => {},
+      teardown: () => {}
+    })
+    const notifiedWithLeft: number[] = []
+    session.subscribe(() => notifiedWithLeft.push(left.length))
+    const before = notifiedWithLeft.length
+
+    session.dispatch({
+      kind: 'MESSAGE',
+      from: 'outro',
+      message: { type: 'LEAVE', payload: {} },
+      now: Date.now()
+    } as never)
+
+    expect(left).toEqual(['outro'])
+    expect(membersAtLeft).toEqual([1])
+    // Toda notificacao causada pelo dispatch ja ve o gancho executado.
+    expect(notifiedWithLeft.slice(before).length).toBeGreaterThan(0)
+    expect(notifiedWithLeft.slice(before).every((count) => count === 1)).toBe(true)
+  })
+})

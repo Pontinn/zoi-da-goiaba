@@ -131,6 +131,8 @@ type HealthListener = (health: SessionHealth) => void
 export interface MediaHooks {
   /** Um membro novo entrou: re-`call` se houver transmissao local ativa. */
   onMemberJoined(peerId: string): void
+  /** Um membro saiu do roster: soltar chamadas e estado por par (C1). */
+  onMemberLeft(peerId: string): void
   /** Um par voltou de reconexao: re-`call` se houver transmissao local ativa. */
   onPeerRecovered(peerId: string): void
   /** Chamada de midia recebida no member peer. */
@@ -203,6 +205,7 @@ const noopCursorHooks: CursorHooks = {
 
 const noopMediaHooks: MediaHooks = {
   onMemberJoined: () => {},
+  onMemberLeft: () => {},
   onPeerRecovered: () => {},
   onIncomingCall: (call) => call.close(),
   dropRemote: () => {},
@@ -1009,6 +1012,14 @@ export class Session {
     for (const peerId of joined) {
       this.dial(peerId)
       this.mediaHooks.onMemberJoined(peerId)
+    }
+
+    // Membros que sairam do roster: a midia solta a chamada de saida e o que
+    // tinha guardado daquele par (C1), antes de qualquer listener ver o estado.
+    const current = this.state.members.map((member) => member.peerId)
+    for (const peerId of previousMembers) {
+      if (peerId === this.state.selfPeerId || current.includes(peerId)) continue
+      this.mediaHooks.onMemberLeft(peerId)
     }
 
     this.notify()
