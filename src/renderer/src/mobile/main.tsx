@@ -1,5 +1,9 @@
+import React from 'react'
+import { createRoot } from 'react-dom/client'
+import '../ui/theme.css'
 import { APP_VERSION } from '../platform'
 import { installMobileBridge } from './mobile-bridge'
+import { MobileShell } from './MobileShell'
 
 // Erro no boot vira mensagem na tela, nunca tela branca.
 function showBootError(error: unknown): void {
@@ -52,6 +56,16 @@ function boot(): void {
     return
   }
   logProbe()
+  const container = document.getElementById('root')
+  if (!container) {
+    showBootError(new Error('Elemento #root nao encontrado no mobile.html'))
+    return
+  }
+  createRoot(container).render(
+    <React.StrictMode>
+      <MobileShell />
+    </React.StrictMode>
+  )
 }
 
 boot()
