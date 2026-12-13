@@ -4,7 +4,7 @@
 // desempate lexicografico so entra quando as DUAS abrem dentro da janela de
 // corrida, para que os dois lados escolham a mesma conexao.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MESH_RACE_GRACE_MS } from '@shared/config'
+import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS } from '@shared/config'
 import { createEnvelope } from '@shared/protocol'
 import type { DataConnection } from 'peerjs'
 import { Mesh, type MeshDirection } from '@renderer/services/mesh'
@@ -287,6 +287,91 @@ describe('mesh / corrida de dial simultaneo', () => {
     // Fechamento deliberado nao vira evento de queda para o resto do app.
     expect(harness.closes).toEqual([])
     expect(harness.mesh.has('zzz')).toBe(false)
+  })
+})
+
+/**
+ * DataConnection com a semantica REAL do `close({ flush: true })` do PeerJS
+ * 1.5.5: so envia o aviso de fechamento e retorna, sem fechar localmente
+ * (bundler.mjs:1186-1192). Conta cada `close()` local.
+ */
+class PeerJsLikeConnection extends FakeConnection {
+  localCloses = 0
+
+  override close(options?: { flush?: boolean }): void {
+    if (options?.flush === true) {
+      this.flushed = true
+      return
+    }
+    this.localCloses += 1
+    super.close()
+  }
+}
+
+describe('mesh / fechamento local mesmo sem resposta do outro lado (C2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('link aberto sem resposta ao flush e fechado localmente na folga', () => {
+    const harness = makeMesh('aaa')
+    const link = new PeerJsLikeConnection('zzz', 'out')
+    harness.attach(link, 'outgoing')
+    link.fire()
+
+    harness.mesh.close('zzz')
+    expect(link.flushed).toBe(true)
+    expect(link.closed).toBe(false)
+
+    vi.advanceTimersByTime(MESH_CLOSE_FLUSH_GRACE_MS - 10)
+    expect(link.closed).toBe(false)
+    vi.advanceTimersByTime(20)
+    expect(link.closed).toBe(true)
+    expect(link.localCloses).toBe(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('closeAll deixa 0 conexoes sem close() local, inclusive com folga pendente', () => {
+    const harness = makeMesh('aaa')
+    const open = new PeerJsLikeConnection('zzz', 'out')
+    const opening = new PeerJsLikeConnection('yyy', 'out')
+    const leaving = new PeerJsLikeConnection('xxx', 'out')
+    harness.attach(open, 'outgoing')
+    harness.attach(opening, 'outgoing')
+    harness.attach(leaving, 'outgoing')
+    open.fire()
+    leaving.fire()
+    // Um par ja removido com a folga do flush ainda correndo.
+    harness.mesh.close('xxx')
+    expect(leaving.closed).toBe(false)
+
+    harness.mesh.closeAll()
+    for (const connection of [open, opening, leaving]) {
+      expect(connection.closed).toBe(true)
+      expect(connection.localCloses).toBe(1)
+    }
+    expect(open.flushed).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('corrida primeiro-que-abrir segue com a vencedora aberta (RF-B14)', () => {
+    const harness = makeMesh('aaa')
+    const outgoing = new PeerJsLikeConnection('zzz', 'out')
+    const incoming = new PeerJsLikeConnection('zzz', 'in')
+    harness.attach(outgoing, 'outgoing')
+    harness.attach(incoming, 'incoming')
+
+    // A NAO preferida abre primeiro e vence; a preferida nunca abre.
+    incoming.fire()
+    vi.advanceTimersByTime(MESH_RACE_GRACE_MS + MESH_CLOSE_FLUSH_GRACE_MS + 10)
+    expect(outgoing.closed).toBe(true)
+    expect(incoming.closed).toBe(false)
+    expect(incoming.localCloses).toBe(0)
+    expect(harness.mesh.isOpen('zzz')).toBe(true)
   })
 })
 

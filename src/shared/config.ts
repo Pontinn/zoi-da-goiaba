@@ -29,6 +29,14 @@ export const MESH_CONNECT_RETRY_INTERVAL_MS = 5_000
  */
 export const MESH_RACE_GRACE_MS = 1_500
 
+/**
+ * Fechamento de link do mesh com `flush`: o PeerJS so envia o aviso de
+ * fechamento e NAO fecha localmente (o outro lado e quem fecha). Se o outro
+ * lado nao responder (caiu sem sair), o link e fechado localmente depois desta
+ * folga, que da tempo de a ultima mensagem (ex.: MOD_REMOVE) chegar antes.
+ */
+export const MESH_CLOSE_FLUSH_GRACE_MS = 2_000
+
 /** Re-dial durante a janela de reconexao. */
 export const RECONNECT_REDIAL_INTERVAL_MS = 3_000
 

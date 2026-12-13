@@ -9,7 +9,7 @@
 // attach (regra antiga) fazia o app insistir justamente na direcao quebrada. A
 // regra agora e "primeira que ABRIR vence": as duas ficam vivas ate uma abrir.
 import type { DataConnection } from 'peerjs'
-import { MESH_RACE_GRACE_MS } from '@shared/config'
+import { MESH_CLOSE_FLUSH_GRACE_MS, MESH_RACE_GRACE_MS } from '@shared/config'
 import {
   createEnvelope,
   validateEnvelope,
@@ -54,6 +54,8 @@ interface MeshEntry {
 
 export class Mesh {
   private readonly entries = new Map<string, MeshEntry>()
+  /** Fechamentos locais agendados depois do `flush` (C2), por conexao. */
+  private readonly hardCloseTimers = new Map<DataConnection, ReturnType<typeof setTimeout>>()
   private selfPeerId = ''
 
   constructor(private readonly callbacks: MeshCallbacks) {}
@@ -321,17 +323,42 @@ export class Mesh {
     for (const link of links) {
       // `flush` so faz sentido em canal ABERTO: num canal que nunca abriu (re-dial
       // de par caido) o peerjs tenta enviar assim mesmo e loga erro.
-      if (link.connection.open) link.connection.close({ flush: true })
-      else link.connection.close()
+      if (link.connection.open) {
+        link.connection.close({ flush: true })
+        // C2: o `flush` do PeerJS so AVISA o outro lado e nao fecha aqui; se ele
+        // caiu sem responder, o link ficaria vivo. Fecha localmente na folga.
+        this.scheduleHardClose(link.connection)
+      } else link.connection.close()
     }
   }
 
+  /**
+   * Saida da sala: TODO link fecha localmente na hora (C2). O aviso com `flush`
+   * vai antes so nos abertos, como cortesia; o LEAVE ja saiu antes do teardown.
+   */
   closeAll(): void {
     for (const [peerId, entry] of [...this.entries]) {
       const links = [...entry.links]
       this.dropEntry(peerId, entry)
-      for (const link of links) link.connection.close({ flush: true })
+      for (const link of links) {
+        if (link.connection.open) link.connection.close({ flush: true })
+        link.connection.close()
+      }
     }
     this.entries.clear()
+    for (const [connection, timer] of [...this.hardCloseTimers]) {
+      clearTimeout(timer)
+      this.hardCloseTimers.delete(connection)
+      connection.close()
+    }
+  }
+
+  private scheduleHardClose(connection: DataConnection): void {
+    if (this.hardCloseTimers.has(connection)) return
+    const timer = setTimeout(() => {
+      this.hardCloseTimers.delete(connection)
+      connection.close()
+    }, MESH_CLOSE_FLUSH_GRACE_MS)
+    this.hardCloseTimers.set(connection, timer)
   }
 }
