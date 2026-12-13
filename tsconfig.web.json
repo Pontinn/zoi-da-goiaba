@@ -30,5 +30,6 @@
     "src/shared/**/*.ts",
     "src/preload/index.d.ts",
     "tests/unit/**/*.ts"
-  ]
+  ],
+  "exclude": ["tests/unit/close-handshake.test.ts"]
 }

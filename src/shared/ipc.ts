@@ -7,6 +7,8 @@ export const IPC = {
   captureListSources: 'capture:list-sources',
   captureSelectSource: 'capture:select-source',
   appGetVersion: 'app:get-version',
+  appCloseRequested: 'app:close-requested',
+  appCloseReady: 'app:close-ready',
   logsOpenFolder: 'logs:open-folder',
   updateCheck: 'update:check',
   updateInstall: 'update:install',
@@ -206,6 +208,13 @@ export interface ZoiApi {
   }
   app: {
     getVersion(): Promise<string>
+    /**
+     * O usuario fechou a janela: o renderer sai da sala e responde com
+     * `confirmClose`. Retorna a funcao de descarte.
+     */
+    onCloseRequested(listener: () => void): () => void
+    /** Avisa o main que a saida terminou e a janela pode fechar. */
+    confirmClose(): void
   }
   logs: {
     /**

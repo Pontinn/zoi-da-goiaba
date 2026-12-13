@@ -21,6 +21,9 @@ import { HomeScreen } from './ui/screens/HomeScreen'
 import { JoinRoomScreen } from './ui/screens/JoinRoomScreen'
 import { RoomScreen } from './ui/screens/RoomScreen'
 
+/** Espera entre o LEAVE e o `confirmClose` ao fechar a janela em sala. */
+const CLOSE_LEAVE_WAIT_MS = 450
+
 function BootScreen({ error }: { error: string | null }): JSX.Element {
   return (
     <div className="z-shell">
@@ -53,6 +56,19 @@ export default function App(): JSX.Element {
     const detachRoom = attachRoomStore()
     const offToast = session.onToast((toast) => store.pushToast(toast.tone, toast.text))
     const offUpdate = window.zoi.update.onStatus((status) => store.setUpdateStatus(status))
+    // Fechar a janela = saida voluntaria: LEAVE pelo mesh (eleicao de dono e fim
+    // da transmissao inclusos) e so depois o main destroi a janela. A espera
+    // cobre os 300 ms do `destroySession` mais folga para o `teardown` rodar.
+    const leaveForClose = async (): Promise<void> => {
+      if (session.getState().phase === 'active') {
+        session.leaveRoom()
+        await new Promise((resolve) => setTimeout(resolve, CLOSE_LEAVE_WAIT_MS))
+      }
+      window.zoi.app.confirmClose()
+    }
+    const offClose = window.zoi.app.onCloseRequested(() => {
+      void leaveForClose()
+    })
 
     const bootstrap = async (): Promise<void> => {
       try {
@@ -89,6 +105,7 @@ export default function App(): JSX.Element {
       detachRoom()
       offToast()
       offUpdate()
+      offClose()
     }
   }, [])
 

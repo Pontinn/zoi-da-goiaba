@@ -37,6 +37,13 @@ export const MESH_RACE_GRACE_MS = 1_500
  */
 export const MESH_CLOSE_FLUSH_GRACE_MS = 2_000
 
+/**
+ * Guarda do handshake de fechamento da janela: o main espera o renderer sair da
+ * sala (LEAVE pelo mesh) por no maximo este tempo e fecha mesmo sem resposta,
+ * para um renderer travado nunca prender o app aberto.
+ */
+export const APP_CLOSE_LEAVE_TIMEOUT_MS = 1_500
+
 /** Re-dial durante a janela de reconexao. */
 export const RECONNECT_REDIAL_INTERVAL_MS = 3_000
 
