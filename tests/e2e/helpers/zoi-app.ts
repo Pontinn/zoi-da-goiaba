@@ -15,6 +15,7 @@ import {
   type Locator,
   type Page
 } from '@playwright/test'
+import { installNetCensus } from './net-probe'
 
 /** Raiz do projeto: `tests/e2e/helpers` -> tres niveis acima. */
 const PROJECT_ROOT = join(__dirname, '..', '..', '..')
@@ -260,6 +261,11 @@ export interface LaunchOptions {
    * antes. Sem isso cada boot nasce num perfil novo e nada persiste.
    */
   userDataDir?: string
+  /**
+   * Instala o censo JS de `RTCPeerConnection`/`WebSocket` da sonda de portas
+   * (`net-probe.ts`) antes de a janela carregar.
+   */
+  netCensus?: boolean
 }
 
 /**
@@ -294,6 +300,9 @@ export async function launchInstance(
     },
     timeout: LAUNCH_TIMEOUT_MS
   })
+
+  // O censo precisa entrar antes do primeiro script da pagina (ver M0).
+  if (options.netCensus) await installNetCensus(app)
 
   // Antes do `firstWindow` de proposito: quanto mais cedo o gancho entra, menor
   // a chance de a janela chegar a piscar no monitor de quem esta usando a

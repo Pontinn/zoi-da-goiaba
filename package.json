@@ -23,6 +23,7 @@
     "test:watch": "vitest",
     "test:e2e": "electron-vite build && playwright test",
     "test:e2e:watchme": "electron-vite build && node scripts/e2e-watchme.mjs",
+    "test:e2e:leak": "electron-vite build && node scripts/e2e-leak.mjs",
     "icon": "node scripts/generate-icon.mjs",
     "audio:probe": "node scripts/audio-probe.mjs",
     "pointer:probe": "node scripts/pointer-probe.mjs",
