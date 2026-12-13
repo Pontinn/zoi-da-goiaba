@@ -31,5 +31,5 @@
     "src/preload/index.d.ts",
     "tests/unit/**/*.ts"
   ],
-  "exclude": ["tests/unit/close-handshake.test.ts"]
+  "exclude": ["tests/unit/close-handshake.test.ts", "tests/unit/net-probe-udp-rule.test.ts"]
 }

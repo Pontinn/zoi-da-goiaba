@@ -10,6 +10,7 @@
 import { execFile } from 'node:child_process'
 import type { ElectronApplication } from '@playwright/test'
 import type { ZoiInstance } from './zoi-app'
+import { splitUdp } from './udp-rule'
 
 /** Acomodacao: no maximo isto esperando a contagem parar de mexer. */
 export const NET_PROBE_SETTLE_MAX_MS = 10_000
@@ -35,6 +36,13 @@ export interface NetSnapshot {
   udp: number
   /** Endpoints UDP na porta 5353 (responder mDNS do Chromium). */
   udpMdns: number
+  /**
+   * Endpoints UDP curinga (`0.0.0.0`/`::`) fora do mDNS: bucket com teto, nao
+   * igualdade (regra M6, `udp-rule.ts`). Ja contados em `udp`.
+   */
+  udpWildcard: number
+  /** Chaves `pid|endereco|porta` dos UDP ligados a endereco (conjunto estrito, M6). */
+  udpBound: string[]
   /** TCP vivo que nao e sinalizacao nem escuta em loopback. */
   tcpOther: number
   /** TCP vivo com porta remota 443 (WebSocket da sinalizacao + fetch de id). */
@@ -237,10 +245,14 @@ export async function readNetCensus(
 /** Leitura unica: SO + censo JS. */
 export async function snapshot(instance: ZoiInstance): Promise<NetSnapshot> {
   const pids = await processTreePids(instance)
-  const buckets = classifySockets(await osSockets(pids))
+  const sockets = await osSockets(pids)
+  const buckets = classifySockets(sockets)
+  const udpSplit = splitUdp(sockets.udp)
   const census = await readNetCensus(instance)
   return {
     ...buckets,
+    udpWildcard: udpSplit.wildcard,
+    udpBound: udpSplit.bound,
     rtcAlive: census?.rtcAlive ?? -1,
     wsAlive: census?.wsAlive ?? -1,
     pids,

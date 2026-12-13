@@ -31,6 +31,7 @@
     "src/preload/**/*.ts",
     "src/shared/**/*.ts",
     "tests/e2e/**/*.ts",
-    "tests/unit/close-handshake.test.ts"
+    "tests/unit/close-handshake.test.ts",
+    "tests/unit/net-probe-udp-rule.test.ts"
   ]
 }

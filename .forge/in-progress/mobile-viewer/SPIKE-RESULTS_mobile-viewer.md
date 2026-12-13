@@ -259,3 +259,35 @@ Controle (`net-leak.spec.ts`, teste `M5 controle`, so com `ZOI_E2E_M5=1`; teto `
 | 2 | 40/40 | 0 | 3891 ms | 2 em todas | 0 | 91 / 131 / 120 / 0 | 34 | 1/0/0/0; todas 1/0/0/0 | 13/0/3/1 -> 12/0/3/1 | 13/0/3/2 -> 12/0/3/2 | novos: 0; faltando: so o curinga da base (A `0.0.0.0:49372`, C `0.0.0.0:54732`) |
 
 As duas series verdes (3,0 e 3,2 min), mecanismo exercitado nas duas. Nada aqui e declarado causa do sintoma de campo alem do medido.
+
+### M6 - regra UDP unica do criterio D19 (sessao 6, decisao do orquestrador)
+
+Motivo: o endpoint curinga do Chromium (`0.0.0.0:<porta>`, um por app no primeiro uso de WebRTC, M4) aparece e some sozinho (M5: sumiu 16,5 s depois da base de A/C com a sala parada; serie 3 da 5.1d: a base de B saiu sem ele e ele apareceu depois). Com igualdade de contagem isso da vermelho sem vazamento nenhum.
+
+Regra (aplicada a TODOS os cenarios de `net-leak.spec.ts` por `expectSameAs`, implementada em `tests/e2e/helpers/udp-rule.ts`):
+- Endpoints UDP curinga (`0.0.0.0` ou `::`, fora do mDNS 5353) vao para o bucket proprio `udpWildcard`, com TETO: no maximo 1 por arvore de processos em TODA leitura (base e cada checagem). Mais de 1 falha.
+- Todos os outros UDP (ligados a endereco) sao comparados como CONJUNTO estrito (pid + endereco + porta): nada novo e nada faltando em relacao a base; nos cenarios "volta a zero", conjunto vazio.
+- tcpOther, rtcAlive e wsAlive continuam com igualdade estrita; tcpSignaling fora (M1); udpMdns fora (M4). O fechar a janela continua exigindo 0 sockets de qualquer tipo (processos mortos). O veredito dos dirigidos S1-S4 conta "acima da base" = bucket estrito acima, endpoint ligado novo ou curinga acima do teto.
+- Substitui a regra por caso da M5 (`expectSameUdpSet`, curinga da base pode faltar) e a igualdade de contagem em `udp`.
+
+Premissa verificada ANTES de aplicar (a regra so e segura se um vazamento aparece como endpoints LIGADOS A ENDERECO novos):
+- Os endpoints da linha de base do churn antes dos consertos (+4 UDP por rodada) NAO foram gravados (so contagens, `churn-baseline.json`); a premissa no churn nao pode ser conferida nos dados gravados. Por isso foi MEDIDA de novo num vazamento real com chave barata: o S1 com o conserto 51f5a61 desligado (`closeUnreachableLinks` comentado so durante a medicao, restaurado depois), execucao de 2026-12-13 18:28, `--retries=0`:
+
+| Rep | base udp (curinga) / rtcAlive | apos 10 discagens udp (curinga) / rtcAlive | ligados novos |
+|---|---|---|---|
+| 1 | 5 (1) / 1 | 45 (1) / 11 | 40 |
+| 2 | 45 (1) / 11 | 84 (0) / 21 | 40 |
+| 3 | 84 (0) / 21 | 124 (0) / 31 | 40 |
+
+- Os 120 endpoints vazados sao TODOS ligados a endereco (192.168.1.2, 26.38.59.243, 172.27.0.1 e fdfd::1a26:3bf3: 4 por RTCPeerConnection, um por interface); o curinga ficou em 1 ou 0 o tempo todo. Coerente com as PCs vivas do D20 (A: 12 ligados para 3 PCs e exatamente 1 curinga) e com o +4 UDP por +1 PC do churn antes do C2. Premissa CONFIRMADA: um RTCPeerConnection vazado aparece como endpoints ligados novos e falha pelo conjunto; acumulo de curinga falha pelo teto.
+- Dentes: com a regra nova o veredito do S1 sem conserto foi "acumula (3/3 acima da base)". Unit `tests/unit/net-probe-udp-rule.test.ts` com o par gravado da rep 1 (fixture `tests/unit/fixtures/net-probe-s1-prefix-leak.json`): a regra FALHA (40 ligados novos, nenhum curinga); mais casos: curinga aparecendo depois da base passa, curinga da base sumindo passa, 2 curingas falham pelo teto, ligado faltando falha, troca de porta com mesma contagem falha, criterio zero.
+
+### D20 - AC-B14 com a 5.1d e a regra M6 (`-g D20 --retries=0`, sessao 6)
+
+| Serie | Entradas | Paradas | Pior latencia | `sound:transmitting` em B | som/toast repetido A/C | raceSwitches / resentOnSwitch / duplicatesDropped / overflow | Voltas com troca E reenvio | B udp(curinga)/tcpOther/rtc/ws base; 10/20/30/40 | A no fim | C no fim | Ligados A/C novos / sumidos |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 40/40 | 0 | 353 ms | 2 em todas | 0 | 138 / 253 / 214 / 0 | 39 | 1(1)/0/0/0; todas 1(1)/0/0/0 | 13(1)/0/3/1 -> 12(0)/0/3/1 | 13(1)/0/3/2 -> 12(0)/0/3/2 | 0 / 0 (so o curinga sumiu) |
+| 2 | 40/40 | 0 | 396 ms | 2 em todas | 0 | 98 / 192 / 182 / 0 | 38 | 1(1)/0/0/0; todas 1(1)/0/0/0 | 13(1)/0/3/1 -> 12(0)/0/3/1 | 13(1)/0/3/2 -> 12(0)/0/3/2 | 0 / 0 (so o curinga sumiu) |
+| 3 | 40/40 | 0 | 427 ms | 2 em todas | 0 | 99 / 184 / 171 / 0 | 37 | 1(1)/0/0/0; todas 1(1)/0/0/0 | 13(1)/0/3/1 -> 12(0)/0/3/1 | 13(1)/0/3/2 -> 12(0)/0/3/2 | 0 / 0 (so o curinga sumiu) |
+
+- 3 de 3 verdes (3,1 / 3,2 / 3,2 min). Nas 3 series a base de B ja tinha o curinga (o caso "curinga aparece depois da base" da serie 3 da sessao 5 nao se repetiu; ele esta coberto pelo unit da M6). Nada aqui e declarado causa do sintoma de campo alem do medido.

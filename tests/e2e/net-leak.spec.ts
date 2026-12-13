@@ -41,6 +41,13 @@ import {
   type OsSockets,
   type SettledSnapshot
 } from './helpers/net-probe'
+import {
+  compareUdp,
+  isWildcardAddress,
+  MDNS_PORT,
+  udpEndpointKey,
+  type UdpCriterion
+} from './helpers/udp-rule'
 
 const LEAK_ENABLED = process.env['ZOI_E2E_LEAK'] === '1'
 const SERIES_DIR = join(__dirname, '..', '..', 'test-results', 'net-probe')
@@ -49,8 +56,12 @@ const CYCLES = Number(process.env['ZOI_E2E_LEAK_CYCLES'] ?? '10') || 10
 /** Tentativas por serie no cenario de entrada que falha. */
 const FAILED_JOIN_ATTEMPTS = 5
 
-/** Buckets que o criterio D19 compara (tcpSignaling depende da M1). */
-const CRITERION_KEYS = ['udp', 'tcpOther', 'rtcAlive', 'wsAlive'] as const
+/**
+ * Buckets que o criterio D19 compara com igualdade estrita (tcpSignaling fica
+ * fora pela M1). `udp` e comparado pela regra M6 (`udp-rule.ts`): curinga com
+ * teto de 1, ligados a endereco por conjunto estrito.
+ */
+const STRICT_KEYS = ['tcpOther', 'rtcAlive', 'wsAlive'] as const
 
 const OWNER = 'Pontin'
 const PROBED = 'Bruna'
@@ -67,6 +78,7 @@ function pick(value: NetSnapshot): Record<string, number> {
   return {
     udp: value.udp,
     udpMdns: value.udpMdns,
+    udpWildcard: value.udpWildcard,
     tcpOther: value.tcpOther,
     tcpSignaling: value.tcpSignaling,
     tcpLocal: value.tcpLocal,
@@ -75,74 +87,51 @@ function pick(value: NetSnapshot): Record<string, number> {
   }
 }
 
-/** Asserta (soft) que os buckets do criterio voltaram ao valor de referencia. */
+/** Resultado da regra M6 entre uma referencia e uma leitura. */
+function udpRule(actual: NetSnapshot, reference: NetSnapshot, criterion: UdpCriterion) {
+  return compareUdp(
+    { wildcard: reference.udpWildcard, bound: reference.udpBound },
+    { wildcard: actual.udpWildcard, bound: actual.udpBound },
+    criterion
+  )
+}
+
+/**
+ * Asserta (soft) o criterio D19 contra a referencia: tcpOther, rtcAlive e
+ * wsAlive iguais; udp pela regra M6 (curinga no maximo 1 nas duas leituras;
+ * ligados a endereco: nenhum novo e nenhum faltando). O fechar a janela segue
+ * exigindo 0 sockets de qualquer tipo (processos mortos).
+ */
 function expectSameAs(label: string, actual: NetSnapshot, reference: NetSnapshot): void {
-  for (const key of CRITERION_KEYS) {
+  for (const key of STRICT_KEYS) {
     expect.soft(actual[key], `${label}: ${key}`).toBe(reference[key])
   }
+  const udp = udpRule(actual, reference, 'equal')
+  expect.soft(udp.wildcardOverCap, `${label}: udp curinga acima do teto`).toEqual([])
+  expect.soft(udp.added, `${label}: udp ligado a endereco novo`).toEqual([])
+  expect.soft(udp.missing, `${label}: udp ligado a endereco sumido`).toEqual([])
 }
 
 type UdpEndpoint = OsSockets['udp'][number]
 
-/** Porta do responder mDNS do Chromium, fora do criterio (como em `udp`). */
-const MDNS_PORT = 5353
-
-function udpKey(endpoint: UdpEndpoint): string {
-  return `${endpoint.OwningProcess}|${endpoint.LocalAddress}|${endpoint.LocalPort}`
-}
-
-/** Chaves pid|endereco|porta dos endpoints UDP do criterio (sem mDNS). */
+/** Chaves pid|endereco|porta de todos os endpoints UDP sem mDNS (diagnostico). */
 function udpKeys(endpoints: readonly UdpEndpoint[]): string[] {
   return endpoints
     .filter((endpoint) => endpoint.LocalPort !== MDNS_PORT)
-    .map(udpKey)
+    .map(udpEndpointKey)
     .sort()
 }
 
-function isWildcard(address: string): boolean {
-  return address === '0.0.0.0' || address === '::'
-}
-
 /**
- * Endpoint UDP persistente da M4 (primeiro uso de WebRTC): o UNICO endpoint
- * curinga (`0.0.0.0`/`::`, fora do mDNS) da base, identificado por pid + porta.
- * Com zero ou mais de um curinga na base nao ha excecao (devolve null).
+ * So para o controle M5: o UNICO endpoint curinga da base (pid + porta), ou
+ * null com zero ou mais de um.
  */
 function persistentWildcardKey(base: readonly UdpEndpoint[]): string | null {
   const wildcards = base.filter(
-    (endpoint) => endpoint.LocalPort !== MDNS_PORT && isWildcard(endpoint.LocalAddress)
+    (endpoint) => endpoint.LocalPort !== MDNS_PORT && isWildcardAddress(endpoint.LocalAddress)
   )
   const only = wildcards.length === 1 ? wildcards[0] : undefined
-  return only ? udpKey(only) : null
-}
-
-/**
- * Comparacao por CONJUNTO dos endpoints UDP (decisao do orquestrador, regra
- * da M5 no SPIKE-RESULTS): (1) nenhum endpoint no fim que nao existia na base;
- * (2) o unico que pode faltar no fim e o curinga persistente da base, porque o
- * controle M5 mostrou que ele some sozinho sem churn. Qualquer outra
- * diferenca falha.
- */
-function expectSameUdpSet(
-  label: string,
-  base: readonly UdpEndpoint[],
-  end: readonly UdpEndpoint[]
-): void {
-  const baseKeys = new Set(udpKeys(base))
-  const endKeys = new Set(udpKeys(end))
-  const allowedMissing = persistentWildcardKey(base)
-  const added = [...endKeys].filter((key) => !baseKeys.has(key))
-  const missing = [...baseKeys].filter((key) => !endKeys.has(key) && key !== allowedMissing)
-  expect.soft(added, `${label}: udp novo no fim`).toEqual([])
-  expect.soft(missing, `${label}: udp sumido no fim`).toEqual([])
-}
-
-/** Igualdade estrita dos buckets do criterio, exceto `udp` (comparado por conjunto). */
-function expectSameExceptUdp(label: string, actual: NetSnapshot, reference: NetSnapshot): void {
-  for (const key of CRITERION_KEYS) {
-    if (key === 'udp') continue
-    expect.soft(actual[key], `${label}: ${key}`).toBe(reference[key])
-  }
+  return only ? udpEndpointKey(only) : null
 }
 
 function logPoint(scenario: string, label: string, value: SettledSnapshot): void {
@@ -427,11 +416,13 @@ test.describe('sonda de portas (D19)', () => {
     logPoint('d20', 'A-base', memberBase)
     const baseUdp = {
       C: (await osSockets(ownerBase.pids)).udp,
-      A: (await osSockets(memberBase.pids)).udp
+      A: (await osSockets(memberBase.pids)).udp,
+      // So diagnostico: endpoints UDP de B na base.
+      B: (await osSockets(probedBase.pids)).udp
     }
 
     const joins: unknown[] = []
-    const d19: Array<{ join: number; probed: SettledSnapshot }> = []
+    const d19: Array<{ join: number; probed: SettledSnapshot; probedUdp: string[] }> = []
     let stalls = 0
     const record = (): void =>
       writeSeries('d20-joins', {
@@ -551,7 +542,7 @@ test.describe('sonda de portas (D19)', () => {
       if (join % 10 === 0) {
         const after = await settledSnapshot(probed)
         logPoint('d20', `B-apos-${join}`, after)
-        d19.push({ join, probed: after })
+        d19.push({ join, probed: after, probedUdp: udpKeys((await osSockets(after.pids)).udp) })
         record()
         if (!D20_MEASURE) expectSameAs(`d20 B apos ${join}`, after, probedBase)
       }
@@ -569,12 +560,9 @@ test.describe('sonda de portas (D19)', () => {
     writeSeries('d20-joins-end', { ownerEnd, memberEnd, baseUdp, endUdp })
     console.log(`[net-probe] d20 paradas=${stalls} em ${D20_JOINS} entradas`)
     if (!D20_MEASURE) {
-      // A e C ficam na sala: udp por conjunto de endpoints (regra da M5),
-      // os demais buckets com igualdade estrita.
-      expectSameExceptUdp('d20 C no fim', ownerEnd, ownerBase)
-      expectSameExceptUdp('d20 A no fim', memberEnd, memberBase)
-      expectSameUdpSet('d20 C no fim', baseUdp.C, endUdp.C)
-      expectSameUdpSet('d20 A no fim', baseUdp.A, endUdp.A)
+      // A e C ficam na sala: mesmo criterio (regra M6).
+      expectSameAs('d20 C no fim', ownerEnd, ownerBase)
+      expectSameAs('d20 A no fim', memberEnd, memberBase)
     }
   })
 
@@ -972,9 +960,14 @@ interface DirectedPoint {
  * vermelho aqui e o resultado da medicao, decidido na Sprint 5).
  */
 function recordVerdict(scenario: string, repeats: DirectedPoint[]): void {
-  const above = repeats.filter(({ base, after }) =>
-    CRITERION_KEYS.some((key) => after[key] > base[key])
-  ).length
+  const above = repeats.filter(({ base, after }) => {
+    const udp = udpRule(after, base, 'equal')
+    return (
+      STRICT_KEYS.some((key) => after[key] > base[key]) ||
+      udp.added.length > 0 ||
+      udp.wildcardOverCap.length > 0
+    )
+  }).length
   const verdict = above >= 2 ? 'acumula' : 'nao acumula'
   console.log(`[net-probe] ${scenario}: ${verdict} (${above}/${repeats.length} acima da base)`)
   writeSeries(`${scenario}-verdict`, {
