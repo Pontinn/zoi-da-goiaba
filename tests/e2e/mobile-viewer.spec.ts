@@ -218,6 +218,29 @@ test.describe('celular assiste uma sala de PC', () => {
     await expect.poll(() => orientationOf(page)).toBe('portrait')
     await expect(page.locator('video')).toHaveCount(0)
 
+    // AC-A13 (parte AUTO): saiu pelo Sair -> reabrir o app NAO reentra.
+    await page.getByTestId('leave-room').tap()
+    await expect(page.getByTestId('home-join')).toBeVisible()
+    await expectRoster(owner, [OWNER])
+    await page.reload()
+    await expect(page.getByTestId('home-join')).toBeVisible()
+    await page.waitForTimeout(4_000)
+    await expect(page.getByTestId('room-code')).toHaveCount(0)
+    expect(await orientationOf(page)).toBe('portrait')
+
+    // AC-A06 (parte AUTO): entrar de novo e assistir volta COM som.
+    await page.getByTestId('home-join').tap()
+    await page.getByTestId('join-code-input').fill(code)
+    await page.getByTestId('join-room-submit').tap()
+    await expect(page.getByTestId('room-code')).toHaveText(code, { timeout: TIMEOUTS.room })
+    await startTransmission(owner, { presetId: 'p720_30', withAudio: false })
+    await expect(items).toHaveCount(1, { timeout: TIMEOUTS.media })
+    await items.first().tap()
+    await expect.poll(() => videoProp(page, 'videoWidth'), { timeout: TIMEOUTS.media }).toBeGreaterThan(0)
+    expect(await videoProp(page, 'muted')).toBe(false)
+    await page.getByTestId('player-back').tap()
+    await stopTransmission(owner)
+
     // Kick: tela terminal em retrato.
     await moderate(owner, PHONE, 'kick')
     await expect(page.getByText('Voce foi desconectado')).toBeVisible({ timeout: TIMEOUTS.room })
