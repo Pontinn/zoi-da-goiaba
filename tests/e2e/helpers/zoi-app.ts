@@ -352,6 +352,44 @@ export async function launchInstance(
 export interface CloseOptions {
   /** Guarda o perfil no disco para um `launchInstance` reabrir depois. */
   keepProfile?: boolean
+  /**
+   * Mata a arvore de processos da instancia SEM sair da sala (queda brusca,
+   * como travar ou cair a energia). So os PIDs da propria instancia, lidos do
+   * `getAppMetrics` dela, sao terminados.
+   */
+  kill?: boolean
+}
+
+/** Termina, por PID, todos os processos da arvore da instancia. */
+async function killInstanceTree(instance: ZoiInstance): Promise<void> {
+  let pids: number[] = []
+  try {
+    pids = await instance.app.evaluate(({ app }) => app.getAppMetrics().map((metric) => metric.pid))
+  } catch (error) {
+    console.warn(`falha ao listar os processos de ${instance.label}:`, error)
+  }
+  const mainPid = instance.app.process().pid
+  if (mainPid !== undefined && !pids.includes(mainPid)) pids.push(mainPid)
+  for (const pid of pids) {
+    try {
+      process.kill(pid)
+    } catch {
+      // ja morreu junto com o main
+    }
+  }
+  // O perfil so pode ser apagado depois que os processos soltarem os arquivos.
+  const isAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const deadline = Date.now() + 10_000
+  while (pids.some(isAlive) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
 }
 
 /** Fecha a instancia e apaga o perfil temporario. Nunca lanca. */
@@ -364,13 +402,21 @@ export async function closeInstance(
     console.log(`erros de console em ${instance.label}:\n  ${instance.consoleErrors.join('\n  ')}`)
   }
   try {
+    if (options.kill) await killInstanceTree(instance)
     await instance.app.close()
   } catch (error) {
     console.warn(`falha ao fechar a instancia ${instance.label}:`, error)
   }
   if (options.keepProfile) return
   try {
-    rmSync(instance.userDataDir, { recursive: true, force: true, maxRetries: 5 })
+    // Depois de um `kill` o Windows ainda segura arquivos do perfil por alguns
+    // instantes (medido: EPERM com a arvore ja morta), dai a espera maior.
+    rmSync(instance.userDataDir, {
+      recursive: true,
+      force: true,
+      maxRetries: options.kill ? 20 : 5,
+      retryDelay: options.kill ? 500 : 100
+    })
   } catch (error) {
     console.warn(`falha ao limpar o perfil de ${instance.label}:`, error)
   }

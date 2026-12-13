@@ -283,14 +283,24 @@ export async function appProcessesAlive(pids: readonly number[]): Promise<number
 }
 
 /**
+ * Teto para o fantasma de quem caiu sumir do roster: a queda so e PERCEBIDA
+ * depois de `HEARTBEAT_TIMEOUT_MS` (6 s) e entao corre `RECONNECT_WINDOW_MS`
+ * (15 s), mais 5 s de folga. Medido: 20 s (janela + 5 s, sem o heartbeat) nao
+ * bastou na primeira execucao do churn (roster parado em 3 quando o esperado
+ * era 2). Valores duplicados de `src/shared/config.ts` porque o e2e nao
+ * importa `@shared`.
+ */
+const GHOST_FREE_ROSTER_TIMEOUT_MS = 6_000 + 15_000 + 5_000
+
+/**
  * Espera o roster de TODAS as instancias vivas ter exatamente `expectedCount`
- * participantes (sem fantasma de quem morreu), ate a janela de reconexao + 5 s.
- * So depois disso o relogio de acomodacao de um cenario com queda comeca.
+ * participantes (sem fantasma de quem morreu). So depois disso o relogio de
+ * acomodacao de um cenario com queda comeca.
  */
 export async function waitGhostFreeRoster(
   instances: readonly ZoiInstance[],
   expectedCount: number,
-  timeoutMs = 20_000
+  timeoutMs = GHOST_FREE_ROSTER_TIMEOUT_MS
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
   for (;;) {

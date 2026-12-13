@@ -1252,6 +1252,14 @@ if (typeof window !== 'undefined') {
     checkHealth: () => session.checkSignalingHealth(),
     health: () => session.getHealth(),
     codecs: () => describeCodecProbe(),
-    codecRoom: () => session.getState().decodeCapabilities
+    codecRoom: () => session.getState().decodeCapabilities,
+    // Sonda de portas (M1): sobe e derruba um member peer sem sala, so fora de
+    // sala (dentro dela o `reset` derrubaria a sessao do usuario).
+    memberPeerCycle: async (): Promise<boolean> => {
+      if (session.getState().phase === 'active') return false
+      await session.start()
+      session.reset()
+      return true
+    }
   }
 }
