@@ -46,6 +46,7 @@ import { describeConnectionState, observePeerJsIce, shortPeerId } from './ice-di
 import { Mesh } from './mesh'
 import {
   PeerManager,
+  DoorRegistrationCancelledError,
   RoomCodeUnavailableError,
   SignalingError,
   type CallMetadata,
@@ -1086,6 +1087,8 @@ export class Session {
       // em `createRoom`, onde `unavailable-id` significa mesmo "codigo em uso".
       await registration
     } catch (error) {
+      // Cancelado por saida ou por nova transferencia de posse: silencioso (C3).
+      if (error instanceof DoorRegistrationCancelledError) return
       if (error instanceof RoomCodeUnavailableError || error instanceof SignalingError) {
         // O peer-manager continua tentando reabrir a porta em background; este
         // aviso e so para o dono nao achar que ja pode passar o codigo adiante.

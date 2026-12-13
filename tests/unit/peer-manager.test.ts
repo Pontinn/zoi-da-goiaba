@@ -11,6 +11,7 @@ import type Peer from 'peerjs'
 import { SIGNALING_HEALTH_CHECK_INTERVAL_MS } from '@shared/config'
 import { toPeerId } from '@renderer/core/room-code'
 import {
+  DoorRegistrationCancelledError,
   PeerManager,
   RoomCodeUnavailableError,
   type DoorHealth
@@ -273,6 +274,119 @@ describe('peer-manager / saude da porta da sala', () => {
 
     expect(created).toHaveLength(1)
     expect(manager.hasDoor).toBe(false)
+    manager.destroy()
+  })
+})
+
+describe('peer-manager / corrida da porta (C3, AC-B08)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Servidor que so responde quando o teste manda (`accept`/`fail`). */
+  const manual: Behavior = () => {}
+
+  function doorPeerOf(manager: PeerManager): unknown {
+    return (manager as unknown as { doorPeer: unknown }).doorPeer
+  }
+
+  it('(a) closeDoor durante o registro destroi o peer e rejeita cancelado', async () => {
+    const { manager, created } = setup(manual)
+    const result = manager.openDoor(CODE, 'create').then(
+      () => 'resolveu',
+      (error: unknown) => error
+    )
+    expect(created).toHaveLength(1)
+
+    manager.closeDoor()
+    expect(created[0]!.destroyed).toBe(true)
+    await settle(0)
+    expect(await result).toBeInstanceOf(DoorRegistrationCancelledError)
+
+    // O `open` atrasado do servidor nao ressuscita a porta.
+    created[0]!.accept()
+    expect(doorPeerOf(manager)).toBeNull()
+    expect(manager.hasDoor).toBe(false)
+    manager.destroy()
+  })
+
+  it('(b) closeDoor durante o registro e openDoor de novo: a fila nao trava', async () => {
+    const { manager, created } = setup((peer, index) => {
+      if (index > 0) acceptSoon(peer, index)
+    })
+    const first = manager.openDoor(CODE, 'create').catch((error: unknown) => error)
+    manager.closeDoor()
+    expect(await first).toBeInstanceOf(DoorRegistrationCancelledError)
+
+    await manager.openDoor(CODE, 'create')
+    expect(manager.doorStatus).toBe('open')
+    expect(doorPeerOf(manager)).toBe(created[1])
+    manager.destroy()
+  })
+
+  it('(c) o cancelado nao mexe no doorCode nem na saude do openDoor mais novo', async () => {
+    const { manager, created, doorHealth } = setup((peer, index) => {
+      if (index > 0) acceptSoon(peer, index)
+    })
+    const old = manager.openDoor(CODE, 'takeover').catch((error: unknown) => error)
+    const newer = manager.openDoor(CODE, 'takeover')
+    expect(await old).toBeInstanceOf(DoorRegistrationCancelledError)
+    await newer
+    await settle(100)
+
+    expect(manager.hasDoor).toBe(true)
+    expect(manager.doorStatus).toBe('open')
+    expect(doorHealth).not.toContain('failed')
+    expect(created[1]!.destroyed).toBe(false)
+    manager.destroy()
+  })
+
+  it('(d) tick de saude durante um takeover em voo nao cancela o registro', async () => {
+    const { manager, created } = setup(manual)
+    const takeover = manager.openDoor(CODE, 'takeover')
+    manager.checkSignalingHealth()
+    await settle(SIGNALING_HEALTH_CHECK_INTERVAL_MS)
+    expect(created).toHaveLength(1)
+    expect(created[0]!.destroyed).toBe(false)
+
+    created[0]!.accept()
+    await takeover
+    expect(manager.doorStatus).toBe('open')
+    manager.destroy()
+  })
+
+  it('(e) openDoor durante recoverDoor: um unico peer de porta e 1 cancelamento', async () => {
+    const { manager, created } = setup((peer, index) => {
+      if (index === 0) acceptSoon(peer, index)
+    })
+    await manager.openDoor(CODE, 'create')
+    const door = created[0]!
+    // A reconexao falha: a recuperacao recria a porta (peer 1, em voo).
+    door.onReconnect = () => door.fail('network')
+    door.disconnect()
+    await settle(50)
+    expect(created).toHaveLength(2)
+    expect(created[1]!.destroyed).toBe(false)
+
+    // Transferencia de posse chegando no meio: o registro da recuperacao cai.
+    const takeover = manager.openDoor(CODE, 'takeover')
+    expect(created[1]!.destroyed).toBe(true)
+    await settle(0)
+    const newest = created[created.length - 1]!
+    newest.accept()
+    await takeover
+    await settle(SIGNALING_HEALTH_CHECK_INTERVAL_MS)
+
+    const live = created.filter((peer) => !peer.destroyed)
+    expect(live).toEqual([newest])
+    expect(doorPeerOf(manager)).toBe(newest)
+    // So o registro da recuperacao foi cancelado (peer 0 caiu pela reconexao).
+    expect(created.slice(1).filter((peer) => peer.destroyed)).toHaveLength(1)
+    expect(manager.doorStatus).toBe('open')
     manager.destroy()
   })
 })
