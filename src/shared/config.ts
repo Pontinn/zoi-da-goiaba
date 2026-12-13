@@ -273,3 +273,14 @@ export const POINTER_LOG_INTERVAL_MS = 10_000
 export const AUDIO_LOG_WINDOW_MS = 10_000
 export const AUDIO_FADE_MS = 1
 export const AUDIO_MAX_SKIP_MS = 200
+
+/**
+ * Viewer movel (feature mobile-viewer).
+ *
+ * `MIN_WEBVIEW_MAJOR`: versao minima do Chromium do Android System WebView
+ * (Chromium 120, dez/2023). Cobre todas as APIs que o renderer usa e permite o
+ * `build.target: 'chrome120'` do bundle movel. O `mobile-public/webview-gate.js`
+ * (ES5, sem modulo) carrega a propria copia deste numero; um teste unitario
+ * compara os dois.
+ */
+export const MIN_WEBVIEW_MAJOR = 120

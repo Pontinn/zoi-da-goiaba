@@ -1,9 +1,14 @@
+import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
 
 // Alias unico de codigo compartilhado entre main, preload e renderer.
 const sharedAlias = { '@shared': resolve(__dirname, 'src/shared') }
+
+const pkg = JSON.parse(readFileSync(resolve(__dirname, 'package.json'), 'utf8')) as {
+  version: string
+}
 
 export default defineConfig({
   main: {
@@ -39,6 +44,8 @@ export default defineConfig({
       }
     },
     plugins: [react()],
+    // Bundle do PC: o codigo so do celular cai fora por constante.
+    define: { __ZOI_MOBILE__: 'false', __APP_VERSION__: JSON.stringify(pkg.version) },
     build: {
       // Pilar de performance: alvo moderno, o Chromium do Electron 43 suporta tudo.
       target: 'chrome140',
