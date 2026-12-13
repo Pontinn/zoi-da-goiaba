@@ -145,6 +145,14 @@ export const MOBILE_COPY_LEVELS: readonly {
 export const MOBILE_RECALL_CLEAR_SAMPLES = 3
 /** RNF-03: janela de estabilidade de uma troca de transmissao no celular. */
 export const MOBILE_SWITCH_SETTLE_MS = 3_000
+/** Feature 9.1: espera apos o `resume` antes de julgar a saude do transporte (exige PONG novo). */
+export const MOBILE_RESUME_PROBE_MS = 3_000
+/** Feature 9.1: tentativas de reentrada automatica (finitas; depois, aviso com "Tentar de novo"). */
+export const MOBILE_REJOIN_MAX_ATTEMPTS = 3
+/** Feature 9.1: intervalo entre tentativas de reentrada. */
+export const MOBILE_REJOIN_RETRY_INTERVAL_MS = 3_000
+/** Feature 9.1 (RF-A51): validade do `zoi:rejoin` salvo depois que o app saiu do primeiro plano. */
+export const MOBILE_REJOIN_SESSION_TTL_MS = 120_000
 /** Teto de rebaixamentos por CPU numa mesma transmissao (evita cadeia de redials). */
 export const CODEC_MAX_DOWNGRADES = 2
 /** Cadencia do log periodico de codec por conexao (5 amostras = 15s). */

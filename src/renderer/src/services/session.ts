@@ -63,7 +63,7 @@ import {
 } from './peer-manager'
 import { IS_MOBILE } from '../platform'
 import { ReconnectionManager } from './reconnection'
-import { hashRejoinKey } from './rejoin-key'
+import { createRejoinKey, hashRejoinKey } from './rejoin-key'
 import {
   StatsMonitor,
   type InboundEntry,
@@ -140,6 +140,31 @@ export const JOIN_REJECT_MESSAGES: Record<JoinRejectReason, string> = {
   version_mismatch: 'Atualize o app para entrar nesta sala.',
   invalid_payload: 'Nao foi possivel entrar na sala.',
   outdated_member: 'Alguem nesta sala esta com o Zoi antigo no PC. Peca para atualizar o app do PC.'
+}
+
+/**
+ * Feature 9.1: contexto da ultima entrada ACEITA do celular. O controlador de
+ * ciclo de vida so escuta e grava em `zoi:rejoin`; quem gera e a `Session`.
+ */
+export interface JoinContext {
+  code: string
+  previousPeerId: string
+  key: string
+}
+
+/** Feature 9.1: estado de reentrada POR SALA (sobrevive ao `teardown`). */
+interface RejoinState {
+  /** Provas a mandar no proximo JOIN_REQUEST (mais recente primeiro, ate 2). */
+  candidates: RejoinProof[]
+  /** Ultimo par (memberPeerId, chave) ENVIADO num JOIN_REQUEST desta sala. */
+  pendingSentKey: RejoinProof | null
+}
+
+/** Feature 9.1: retrato do celular no `pause`, para julgar a saude no `resume`. */
+export interface PauseSnapshot {
+  selfIsOwner: boolean
+  /** Outros membros do roster no `pause`. */
+  roster: string[]
 }
 
 export interface Toast {
@@ -315,6 +340,11 @@ export class Session {
    */
   private rejoinKeyHash: string | null = null
   private rejoinCandidates: RejoinProof[] = []
+  /** Feature 9.1: chave da tentativa de entrada em curso (so celular). */
+  private attemptKey: { code: string; key: string } | null = null
+  private readonly rejoinStates = new Map<string, RejoinState>()
+  private lastJoinContext: JoinContext | null = null
+  private readonly joinContextListeners = new Set<(context: JoinContext) => void>()
   private mediaHooks: MediaHooks = noopMediaHooks
   private cursorHooks: CursorHooks = noopCursorHooks
 
@@ -605,6 +635,7 @@ export class Session {
     // ociosos na Home; cada nova tentativa sobe um peer novo.
     try {
       const selfPeerId = await this.start()
+      if (this.clientKind === CLIENT_KIND_MOBILE) await this.prepareRejoinAttempt(code)
       const deadline = Date.now() + JOIN_PEER_UNAVAILABLE_RETRY_WINDOW_MS
       let timeoutRetries = JOIN_TIMEOUT_RETRIES
 
@@ -654,6 +685,7 @@ export class Session {
         await this.leaveOutdatedRoom(accept.ownerPeerId)
         throw new OutdatedRoomError()
       }
+      this.commitJoinContext(code, selfPeerId)
       this.startBackgroundTimers()
 
       // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
@@ -669,10 +701,109 @@ export class Session {
         })
       }
     } catch (error) {
+      this.chainFailedAttempt(code)
       // A recusa por versao ja saiu pelo caminho voluntario com espera.
       if (!(error instanceof OutdatedRoomError)) this.teardown()
       throw error
     }
+  }
+
+  // --- reentrada do celular (Feature 9.1) ----------------------------------
+
+  /** Chave NOVA por tentativa; candidatos lidos SO da entrada deste codigo. */
+  private async prepareRejoinAttempt(code: string): Promise<void> {
+    const key = createRejoinKey()
+    this.rejoinKeyHash = await hashRejoinKey(key)
+    this.rejoinCandidates = [...(this.rejoinStates.get(code)?.candidates ?? [])]
+    this.attemptKey = { code, key }
+  }
+
+  /** JOIN_ACCEPT: nasce o contexto de reentrada e os candidatos zeram. */
+  private commitJoinContext(code: string, selfPeerId: string): void {
+    const attempt = this.attemptKey
+    this.attemptKey = null
+    this.rejoinCandidates = []
+    if (!attempt || attempt.code !== code) return
+    this.rejoinStates.delete(code)
+    const context: JoinContext = { code, previousPeerId: selfPeerId, key: attempt.key }
+    this.lastJoinContext = context
+    for (const listener of this.joinContextListeners) listener(context)
+  }
+
+  /**
+   * W3(c): a tentativa pode ter sido ADMITIDA com o JOIN_ACCEPT perdido. O par
+   * ENVIADO entra na frente dos candidatos (corte em 2) para a proxima.
+   */
+  private chainFailedAttempt(code: string): void {
+    const attempt = this.attemptKey
+    this.attemptKey = null
+    this.rejoinCandidates = []
+    if (!attempt || attempt.code !== code) return
+    const entry = this.rejoinStates.get(code)
+    const sent = entry?.pendingSentKey
+    if (!entry || !sent) return
+    entry.candidates = [
+      sent,
+      ...entry.candidates.filter((proof) => proof.previousPeerId !== sent.previousPeerId)
+    ].slice(0, 2)
+    entry.pendingSentKey = null
+  }
+
+  /** Entrada automatica do celular: `joinRoom` com o contexto salvo como candidato. */
+  async rejoinRoom(context: JoinContext): Promise<void> {
+    const validation = validateRoomCode(context.code)
+    if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
+    const code = validation.code
+    const entry = this.rejoinStates.get(code) ?? { candidates: [], pendingSentKey: null }
+    if (!entry.candidates.some((proof) => proof.previousPeerId === context.previousPeerId)) {
+      entry.candidates = [
+        ...entry.candidates,
+        { previousPeerId: context.previousPeerId, key: context.key }
+      ].slice(0, 2)
+    }
+    this.rejoinStates.set(code, entry)
+    await this.joinRoom(code)
+  }
+
+  /** Saida explicita, kick/ban, sala encerrada ou TTL vencido: esquece a sala. */
+  clearRejoinState(rawCode: string): void {
+    const validation = validateRoomCode(rawCode)
+    const code = validation.ok ? validation.code : rawCode
+    this.rejoinStates.delete(code)
+    if (this.lastJoinContext?.code === code) this.lastJoinContext = null
+  }
+
+  getJoinContext(): JoinContext | null {
+    return this.lastJoinContext
+  }
+
+  onJoinContext(listener: (context: JoinContext) => void): () => void {
+    this.joinContextListeners.add(listener)
+    return () => this.joinContextListeners.delete(listener)
+  }
+
+  /** Repassa a carencia pos-resume aos links `up` (W2). */
+  refreshAfterResume(resumedAt: number): void {
+    this.reconnection.refreshAfterResume(resumedAt)
+  }
+
+  /**
+   * W4 + W-d: o transporte DESTE celular esta saudavel, por evidencia RECENTE
+   * (PONG depois de `resumedAt`), nao pelo status bruto `up`. Atalho do dono so
+   * se ja era dono no `pause`; posse ganha em segundo plano exige PONG da
+   * maioria; roster que encolheu so para o celular durante a pausa nao vale.
+   */
+  isTransportHealthy(resumedAt: number, pause: PauseSnapshot | null = null): boolean {
+    const state = this.state
+    if (state.phase !== 'active' || !this.peerManager.isMemberRegistered()) return false
+    const others = this.otherMemberPeerIds()
+    if (pause !== null && pause.roster.length > 0 && others.length === 0) return false
+    const isOwner = state.ownerPeerId === state.selfPeerId
+    if (isOwner && (pause === null || pause.selfIsOwner)) return true
+    const fresh = (peerId: string): boolean =>
+      (this.reconnection.lastPongAt(peerId) ?? 0) > resumedAt
+    if (!isOwner && state.ownerPeerId !== null && fresh(state.ownerPeerId)) return true
+    return others.filter(fresh).length > others.length / 2
   }
 
   /**
@@ -963,6 +1094,13 @@ export class Session {
     }
     if (this.rejoinKeyHash !== null) request.rejoinKeyHash = this.rejoinKeyHash
     if (this.rejoinCandidates.length > 0) request.rejoin = this.rejoinCandidates.slice(0, 2)
+    // W3(c): grava o par ENVIADO antes de ele sair no fio.
+    const attempt = this.attemptKey
+    if (attempt) {
+      const entry = this.rejoinStates.get(attempt.code) ?? { candidates: [], pendingSentKey: null }
+      entry.pendingSentKey = { previousPeerId: request.memberPeerId, key: attempt.key }
+      this.rejoinStates.set(attempt.code, entry)
+    }
     return request
   }
 

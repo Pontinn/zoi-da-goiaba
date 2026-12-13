@@ -150,3 +150,70 @@ describe('reconnection / par que morreu vs par que nunca conectou', () => {
     manager.destroy()
   })
 })
+
+describe('reconnection / volta do segundo plano (Feature 9.1, W2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.setSystemTime(0)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('[congelado] pausa de 5 s: sem refresh o link `up` cai; com refresh ganha carencia e PING na hora', () => {
+    const plain = harness()
+    plain.manager.markOpen('b')
+    vi.advanceTimersByTime(1_000)
+    // Timers congelados: o relogio salta 5 s sem nenhum tick no meio.
+    vi.setSystemTime(Date.now() + 5_000)
+    vi.advanceTimersByTime(1_000)
+    expect(plain.reconnecting).toEqual(['b'])
+    plain.manager.destroy()
+
+    const refreshed = harness()
+    refreshed.manager.markOpen('b')
+    vi.advanceTimersByTime(1_000)
+    vi.setSystemTime(Date.now() + 5_000)
+    const resumedAt = Date.now()
+    const pingsBefore = refreshed.pings.length
+    refreshed.manager.refreshAfterResume(resumedAt)
+    expect(refreshed.pings.length).toBe(pingsBefore + 1)
+    expect(refreshed.manager.phaseOf('b')).toBe('up')
+    expect(refreshed.manager.lastPongAt('b')).toBe(resumedAt)
+
+    const last = refreshed.pings[refreshed.pings.length - 1]
+    vi.advanceTimersByTime(300)
+    refreshed.manager.handlePong('b', last?.seq ?? 0)
+    expect(refreshed.manager.lastPongAt('b')).toBeGreaterThan(resumedAt)
+    refreshed.manager.destroy()
+  })
+
+  it('[rodando] link vivo segue com PONG recente; o refresh e inofensivo', () => {
+    const { manager, pings, reconnecting } = harness()
+    manager.markOpen('b')
+    for (let elapsed = 0; elapsed < 5_000; elapsed += HEARTBEAT_INTERVAL_MS) {
+      vi.advanceTimersByTime(HEARTBEAT_INTERVAL_MS)
+      const last = pings[pings.length - 1]
+      if (last) manager.handlePong('b', last.seq)
+    }
+    const resumedAt = Date.now()
+    manager.refreshAfterResume(resumedAt)
+    expect(reconnecting).toEqual([])
+    expect(manager.phaseOf('b')).toBe('up')
+    manager.destroy()
+  })
+
+  it('link que ja caiu durante a pausa nao e tocado pelo refresh', () => {
+    const { manager, pings } = harness()
+    manager.markOpen('b')
+    // Rodando sem PONG (rede cortada na pausa): o heartbeat ja derrubou o link.
+    vi.advanceTimersByTime(8_000)
+    expect(manager.phaseOf('b')).toBe('reconnecting')
+    const pingsBefore = pings.length
+    manager.refreshAfterResume(Date.now())
+    expect(manager.phaseOf('b')).toBe('reconnecting')
+    expect(pings.length).toBe(pingsBefore)
+    manager.destroy()
+  })
+})

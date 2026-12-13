@@ -185,6 +185,11 @@ export class PeerManager {
     return this.memberPeer?.id ?? ''
   }
 
+  /** Feature 9.1: o member peer esta registrado na sinalizacao AGORA. */
+  isMemberRegistered(): boolean {
+    return !isUnregistered(this.memberPeer)
+  }
+
   /** Ha uma porta sob responsabilidade deste app (aberta ou em recuperacao). */
   get hasDoor(): boolean {
     return this.doorCode !== null

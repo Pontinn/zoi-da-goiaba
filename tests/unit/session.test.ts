@@ -1020,6 +1020,8 @@ describe('session / celular admitido por dono antigo sai com LEAVE entregue (7.4
       (error: Error) => error.name
     )
     await vi.advanceTimersByTimeAsync(1)
+    // Feature 9.1: o celular calcula o sha256 da chave nova antes do JOIN_REQUEST.
+    await vi.waitFor(() => expect(harness.doors.length).toBeGreaterThan(0))
     const door = harness.doors[0]
     if (!door) throw new Error('o door deveria ter sido discado')
     door.open = true
@@ -1097,6 +1099,8 @@ describe('session / celular admitido por dono antigo sai com LEAVE entregue (7.4
     const { session, doors } = makeSession()
     const promise = session.joinRoom(CODE)
     await vi.advanceTimersByTimeAsync(1)
+    // Feature 9.1: o celular calcula o sha256 da chave nova antes do JOIN_REQUEST.
+    await vi.waitFor(() => expect(doors.length).toBeGreaterThan(0))
     const door = doors[0]
     if (!door) throw new Error('o door deveria ter sido discado')
     door.open = true
@@ -1112,6 +1116,8 @@ describe('session / celular admitido por dono antigo sai com LEAVE entregue (7.4
     session.setIdentity('Eu', 'i-me', 'mobile')
     const promise = session.joinRoom(CODE)
     await vi.advanceTimersByTimeAsync(1)
+    // Feature 9.1: o celular calcula o sha256 da chave nova antes do JOIN_REQUEST.
+    await vi.waitFor(() => expect(doors.length).toBeGreaterThan(0))
     const door = doors[0]
     if (!door) throw new Error('o door deveria ter sido discado')
     door.open = true
@@ -1133,6 +1139,8 @@ describe('session / celular admitido por dono antigo sai com LEAVE entregue (7.4
       'Alguem nesta sala esta com o Zoi antigo no PC (Leo, Bia). Peca para atualizar o app do PC.'
     )
     await vi.advanceTimersByTimeAsync(1)
+    // Feature 9.1: o celular calcula o sha256 da chave nova antes do JOIN_REQUEST.
+    await vi.waitFor(() => expect(doors.length).toBeGreaterThan(0))
     const door = doors[0]
     if (!door) throw new Error('o door deveria ter sido discado')
     door.open = true
@@ -1176,5 +1184,290 @@ describe('session / regra positiva de membro desatualizado no dono (7.4 caso 1)'
       })
     ).toEqual(['Velho'])
     expect(outdatedMemberNicknames({ ...base, clientKinds: {} })).toEqual([])
+  })
+})
+
+// --- mobile-viewer Feature 9.1: contexto de reentrada nasce na Session -------
+
+describe('session / contexto de reentrada do celular (9.1)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  type JoinRequestSeen = {
+    memberPeerId: string
+    rejoinKeyHash?: string
+    rejoin?: { previousPeerId: string; key: string }[]
+  }
+
+  function requestsOf(doors: FakeConnection[]): JoinRequestSeen[] {
+    return doors.flatMap((door) =>
+      door.sent
+        .filter((envelope) => (envelope as { type?: string }).type === 'JOIN_REQUEST')
+        .map((envelope) => (envelope as { payload: JoinRequestSeen }).payload)
+    )
+  }
+
+  /** Abre a proxima porta discada e devolve a conexao (ja com o JOIN_REQUEST enviado). */
+  async function openNextDoor(doors: FakeConnection[], index: number): Promise<FakeConnection> {
+    await vi.waitFor(() => expect(doors.length).toBeGreaterThan(index))
+    const door = doors[index] as FakeConnection
+    door.open = true
+    door.emit('open')
+    return door
+  }
+
+  /** Dono NOVO: a propria entrada volta com `clientKind` (senao e a saida da 7.4). */
+  function mobileAccept(): JoinAcceptPayload {
+    const accept = acceptPayload()
+    accept.members = accept.members.map((member) =>
+      member.peerId === SELF ? { ...member, clientKind: 'mobile' } : member
+    )
+    return accept
+  }
+
+  function setMemberPeerId(session: Session, peerId: string): void {
+    ;(session as unknown as { peerManager: { memberPeerId: string } }).peerManager.memberPeerId =
+      peerId
+  }
+
+  it('entrada MANUAL do celular: hash no pedido e contexto com a chave que bate', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    const contexts: unknown[] = []
+    session.onJoinContext((context) => contexts.push(context))
+    const promise = session.joinRoom(CODE)
+    const door = await openNextDoor(doors, 0)
+    door.emit('data', createEnvelope('JOIN_ACCEPT', mobileAccept(), DOOR_ID, 0))
+    await promise
+
+    const [request] = requestsOf(doors)
+    const context = session.getJoinContext()
+    expect(context).toMatchObject({ code: CODE, previousPeerId: SELF })
+    expect(contexts).toEqual([context])
+    expect(request?.rejoinKeyHash).toBe(await hashRejoinKey(context?.key ?? ''))
+    expect(request?.rejoin).toBeUndefined()
+    session.teardown()
+  })
+
+  it('PC: sem chave, sem contexto (fluxo de hoje)', async () => {
+    const { session, doors } = makeSession()
+    const promise = session.joinRoom(CODE)
+    await vi.advanceTimersByTimeAsync(1)
+    const door = doors[0] as FakeConnection
+    door.open = true
+    door.emit('open')
+    door.emit('data', createEnvelope('JOIN_ACCEPT', mobileAccept(), DOOR_ID, 0))
+    await promise
+    expect(requestsOf(doors)[0]).not.toHaveProperty('rejoinKeyHash')
+    expect(session.getJoinContext()).toBeNull()
+    session.teardown()
+  })
+
+  it('JOIN_ACCEPT perdido + nova tentativa em sala cheia: candidato encadeado substitui', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    setMemberPeerId(session, 'cel-1')
+    const first = session.joinRoom(CODE).catch((error: Error) => error.name)
+    // O dono admitiu, mas a resposta nunca chega: o canal cai depois de aberto.
+    ;(await openNextDoor(doors, 0)).emit('close')
+    ;(await openNextDoor(doors, 1)).emit('close')
+    expect(await first).toBe('JoinTimeoutError')
+    const firstRequest = requestsOf(doors)[0] as JoinRequestSeen
+
+    setMemberPeerId(session, 'cel-2')
+    const second = session.joinRoom(CODE)
+    const door = await openNextDoor(doors, 2)
+    const secondRequest = requestsOf(doors)[2] as JoinRequestSeen
+    expect(secondRequest.rejoin?.[0]?.previousPeerId).toBe('cel-1')
+    expect(await hashRejoinKey(secondRequest.rejoin?.[0]?.key ?? '')).toBe(
+      firstRequest.rejoinKeyHash
+    )
+
+    // Dono 8/8 com o fantasma `cel-1` admitido na tentativa perdida.
+    const { admit } = await import('@renderer/core/admission')
+    const members = [
+      { peerId: 'dono', installId: 'i-dono', nickname: 'Dono', joinedAt: 1, isOwner: true },
+      ...Array.from({ length: 6 }, (_, index) => ({
+        peerId: `pc${index}`,
+        installId: `i-pc${index}`,
+        nickname: `Pc${index}`,
+        joinedAt: 2 + index,
+        isOwner: false
+      })),
+      {
+        peerId: 'cel-1',
+        installId: 'i-me',
+        nickname: 'Eu',
+        joinedAt: 9,
+        isOwner: false,
+        clientKind: 'mobile',
+        rejoinKeyHash: firstRequest.rejoinKeyHash
+      }
+    ]
+    const decision = admit(createEnvelope('JOIN_REQUEST', secondRequest as never, 'cel-2', 0), {
+      roomMeta: { code: CODE, limit: 8, createdAt: 0 },
+      rosterVersion: 9,
+      ownerPeerId: 'dono',
+      members,
+      banList: [],
+      now: 10,
+      rejoinHashesOfRequest: await Promise.all(
+        (secondRequest.rejoin ?? []).map(async (proof) => ({
+          previousPeerId: proof.previousPeerId,
+          hash: await hashRejoinKey(proof.key)
+        }))
+      )
+    })
+    expect('accept' in decision && decision.replacedPeerId).toBe('cel-1')
+    door.emit('data', createEnvelope('JOIN_ACCEPT', mobileAccept(), DOOR_ID, 0))
+    await second
+    session.teardown()
+  })
+
+  it('chave de OUTRA sala nunca e enviada', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    // Tentativa na outra sala que falha DEPOIS de enviar: candidatos ficam la.
+    const other = session
+      .rejoinRoom({ code: 'outra-sala', previousPeerId: 'x', key: 'k'.repeat(43) })
+      .catch((error: Error) => error.name)
+    expect(requestsOf(doors).length).toBe(0)
+    ;(await openNextDoor(doors, 0)).emit('close')
+    ;(await openNextDoor(doors, 1)).emit('close')
+    expect(await other).toBe('JoinTimeoutError')
+    expect(requestsOf(doors)[0]?.rejoin?.[0]?.previousPeerId).toBe('x')
+
+    const promise = session.joinRoom(CODE)
+    const door = await openNextDoor(doors, 2)
+    expect(requestsOf([door])[0]?.rejoin).toBeUndefined()
+    door.emit('data', createEnvelope('JOIN_ACCEPT', mobileAccept(), DOOR_ID, 0))
+    await promise
+    session.teardown()
+  })
+
+  it('rejoinRoom manda o contexto salvo como candidato; clearRejoinState esquece', async () => {
+    const { session, doors } = makeSession()
+    session.setIdentity('Eu', 'i-me', 'mobile')
+    const saved = { code: CODE, previousPeerId: 'cel-old', key: createRejoinKey() }
+    const promise = session.rejoinRoom(saved)
+    const door = await openNextDoor(doors, 0)
+    expect(requestsOf(doors)[0]?.rejoin).toEqual([{ previousPeerId: 'cel-old', key: saved.key }])
+    door.emit('data', createEnvelope('JOIN_ACCEPT', mobileAccept(), DOOR_ID, 0))
+    await promise
+    expect(session.getJoinContext()?.previousPeerId).toBe(SELF)
+    session.clearRejoinState(CODE)
+    expect(session.getJoinContext()).toBeNull()
+    session.teardown()
+  })
+})
+
+describe('session / isTransportHealthy (9.1, W4 + W-d + rev 6)', () => {
+  const RESUMED_AT = 50_000
+
+  function healthSession(options: {
+    owner: string
+    others: string[]
+    pongs: Record<string, number>
+    registered?: boolean
+  }): Session {
+    const { session } = makeSession()
+    const base = (session as unknown as { state: Record<string, unknown> }).state
+    ;(session as unknown as { state: unknown }).state = {
+      ...base,
+      phase: 'active',
+      selfPeerId: SELF,
+      ownerPeerId: options.owner,
+      members: [SELF, ...options.others].map((peerId, index) => ({
+        peerId,
+        installId: `i-${peerId}`,
+        nickname: peerId,
+        joinedAt: index + 1,
+        isOwner: peerId === options.owner
+      }))
+    }
+    const internals = session as unknown as {
+      peerManager: Record<string, unknown>
+      reconnection: { lastPongAt: (peerId: string) => number | null }
+    }
+    internals.peerManager['isMemberRegistered'] = () => options.registered ?? true
+    internals.reconnection.lastPongAt = (peerId) => options.pongs[peerId] ?? null
+    return session
+  }
+
+  it('PC caido com o dono respondendo: saudavel (nao reentra)', () => {
+    const session = healthSession({
+      owner: 'dono',
+      others: ['dono', 'pc1', 'pc2'],
+      pongs: { dono: RESUMED_AT + 500, pc1: RESUMED_AT - 4_000 }
+    })
+    expect(
+      session.isTransportHealthy(RESUMED_AT, { selfIsOwner: false, roster: ['dono', 'pc1', 'pc2'] })
+    ).toBe(true)
+  })
+
+  it('link morto ainda `up` sem PONG apos o resume: nao saudavel (reentra)', () => {
+    const session = healthSession({
+      owner: 'dono',
+      others: ['dono', 'pc1'],
+      // Carencia do refresh: lastPongAt = resumedAt, nunca maior.
+      pongs: { dono: RESUMED_AT, pc1: RESUMED_AT }
+    })
+    expect(session.isTransportHealthy(RESUMED_AT, null)).toBe(false)
+  })
+
+  it('dono em eleicao com a maioria respondendo: saudavel', () => {
+    const session = healthSession({
+      owner: 'dono',
+      others: ['dono', 'pc1', 'pc2'],
+      pongs: { pc1: RESUMED_AT + 10, pc2: RESUMED_AT + 20 }
+    })
+    expect(session.isTransportHealthy(RESUMED_AT, null)).toBe(true)
+  })
+
+  it('member peer desregistrado: nao saudavel', () => {
+    const session = healthSession({
+      owner: SELF,
+      others: ['pc1'],
+      pongs: { pc1: RESUMED_AT + 10 },
+      registered: false
+    })
+    expect(session.isTransportHealthy(RESUMED_AT, null)).toBe(false)
+  })
+
+  it('[rodando] rede cortada na pausa e celular eleito dono de roster so dele: nao saudavel', () => {
+    const session = healthSession({ owner: SELF, others: [], pongs: {} })
+    // Mesmo quem ja era dono: roster que encolheu so para ele na pausa nao vale.
+    expect(session.isTransportHealthy(RESUMED_AT, { selfIsOwner: true, roster: ['pc1'] })).toBe(
+      false
+    )
+    expect(
+      session.isTransportHealthy(RESUMED_AT, { selfIsOwner: false, roster: ['dono', 'pc1'] })
+    ).toBe(false)
+  })
+
+  it('posse recebida em segundo plano com os outros respondendo: saudavel', () => {
+    const session = healthSession({
+      owner: SELF,
+      others: ['pc1', 'pc2'],
+      pongs: { pc1: RESUMED_AT + 100, pc2: RESUMED_AT + 300 }
+    })
+    expect(
+      session.isTransportHealthy(RESUMED_AT, { selfIsOwner: false, roster: ['dono', 'pc1', 'pc2'] })
+    ).toBe(true)
+  })
+
+  it('posse recebida em segundo plano SEM PONG novo: nao saudavel; dono desde antes: atalho', () => {
+    const session = healthSession({ owner: SELF, others: ['pc1', 'pc2'], pongs: {} })
+    expect(
+      session.isTransportHealthy(RESUMED_AT, { selfIsOwner: false, roster: ['pc1', 'pc2'] })
+    ).toBe(false)
+    expect(
+      session.isTransportHealthy(RESUMED_AT, { selfIsOwner: true, roster: ['pc1', 'pc2'] })
+    ).toBe(true)
   })
 })
