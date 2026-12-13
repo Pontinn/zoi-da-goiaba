@@ -1931,3 +1931,99 @@ describe('room-state / reentrada do celular (7.2)', () => {
     expect(sounds(result.effects)).toEqual(['entered'])
   })
 })
+
+// --- mobile-viewer Feature 7.3: celular nao transmite; MEDIA_CUT -------------
+
+describe('room-state / guardas do celular e MEDIA_CUT (7.3)', () => {
+  const cel: RosterMember = { ...member('cel', 30), clientKind: 'mobile' }
+  const start = (txId: string): ProtocolMessage => ({
+    type: 'TX_START',
+    payload: {
+      txId,
+      presetId: 'p1080_30',
+      hasAudio: true,
+      sourceKind: 'screen',
+      sourceLabel: 'Tela',
+      startedAt: 10
+    }
+  })
+  const base = (): RoomState =>
+    joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10), member('pc-2', 20), cel], 'owner')
+  const withTx = (): RoomState =>
+    reduce(base(), { kind: 'MESSAGE', from: 'pc-2', message: start('tx-2'), now: 1_100 }).state
+
+  it('TX_START de membro mobile e descartado com log e contador, sem fechar o link', () => {
+    const result = reduce(base(), { kind: 'MESSAGE', from: 'cel', message: start('tx-cel'), now: 1_100 })
+    expect(result.state.transmissions['tx-cel']).toBeUndefined()
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', level: 'warn', counter: 'reject:TX_START' })
+    ])
+    expect(sounds(result.effects)).toEqual([])
+  })
+
+  it('TX_START de membro com clientKind desconhecido (tablet) segue como desktop', () => {
+    const state = joinedState(
+      'pc-1',
+      [member('owner', 0, true), member('pc-1', 10), { ...member('tab', 40), clientKind: 'tablet' }],
+      'owner'
+    )
+    const result = reduce(state, { kind: 'MESSAGE', from: 'tab', message: start('tx-tab'), now: 1_100 })
+    expect(result.state.transmissions['tx-tab']).toBeDefined()
+  })
+
+  it('MEDIA_CUT do transmissor do txId e gravado; TX_STOP e LOCAL_WATCHING limpam', () => {
+    const cut = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    }).state
+    expect(cut.mediaCuts).toEqual({ 'tx-2': 'sender_cpu' })
+    const watched = reduce(cut, { kind: 'LOCAL_WATCHING', txId: 'tx-2', now: 1_300 }).state
+    expect(watched.mediaCuts).toEqual({})
+    const stopped = reduce(cut, {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'TX_STOP', payload: { txId: 'tx-2', reason: 'manual' } },
+      now: 1_300
+    }).state
+    expect(stopped.mediaCuts).toEqual({})
+  })
+
+  it('MEDIA_CUT de quem NAO e o transmissor do txId e descartado com contador', () => {
+    const result = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'owner',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', counter: 'reject:MEDIA_CUT' })
+    ])
+  })
+
+  it('MEDIA_CUT para txId inexistente e ignorado com contador', () => {
+    const result = reduce(base(), {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'nada', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', counter: 'ignore:MEDIA_CUT_unknown_tx' })
+    ])
+  })
+
+  it('MEDIA_CUT de fora do roster: rejeitado e o link fechado', () => {
+    const result = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'estranho',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(kinds(result.effects)).toEqual(['log', 'closeConnection'])
+  })
+})

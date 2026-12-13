@@ -376,7 +376,8 @@ describe('session / dial-back da admissao no lado do DONO', () => {
       connection.open = true
       connection.emit('open')
       connection.emit('data', createEnvelope('JOIN_REQUEST', payload as never, peer, 0))
-      await vi.advanceTimersByTimeAsync(1)
+      // O sha256 roda fora dos timers falsos: espera a resposta de verdade.
+      await vi.waitFor(() => expect(connection.sent.length).toBeGreaterThan(0))
       return connection
     }
     const base = { nickname: 'Cel', installId: 'i-cel', clientKind: 'mobile' }

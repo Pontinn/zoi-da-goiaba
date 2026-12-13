@@ -101,6 +101,11 @@ export interface RoomState {
   pendingHellos: PendingHello[]
   /** peerIds cujo som "entrou" ja tocou (evita tocar duas vezes por par). */
   announcedPeers: string[]
+  /**
+   * txId -> motivo do MEDIA_CUT recebido do transmissor (so celular usa; o PC
+   * grava e a UI ignora). Limpo por LOCAL_WATCHING daquele txId e por TX_STOP.
+   */
+  mediaCuts: Record<string, string>
 }
 
 export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomState {
@@ -121,7 +126,8 @@ export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomSta
     decodeCapabilities: {},
     peerLinks: {},
     pendingHellos: [],
-    announcedPeers: []
+    announcedPeers: [],
+    mediaCuts: {}
   }
 }
 
@@ -137,7 +143,13 @@ export type Effect =
   | { kind: 'send'; to: string; message: ProtocolMessage }
   | { kind: 'broadcast'; message: ProtocolMessage }
   | { kind: 'closeConnection'; peerId: string }
-  | { kind: 'log'; level: 'info' | 'warn'; text: string }
+  | {
+      kind: 'log'
+      level: 'info' | 'warn'
+      text: string
+      /** Chave do contador de descarte (LESSONS: nenhum descarte sem contador). */
+      counter?: string
+    }
   /** O cliente virou dono: registrar o door peer e passar a emitir ROSTER_UPDATE. */
   | { kind: 'assumeOwnership'; rebroadcast: boolean }
   /** Dono saindo: liberar o id do door ANTES de anunciar a transferencia (R5). */
@@ -610,6 +622,10 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
 
     case 'TX_START': {
       if (!senderIsMember) return rejectFrom(state, from, senderIsMember, 'TX_START')
+      // Celular nunca transmite (RF-A20): TX_START dele e descartado por todos.
+      if (isMobileMember(findMember(state, from))) {
+        return rejectFrom(state, from, senderIsMember, 'TX_START')
+      }
       const payload = message.payload
       const videoCodec = isVideoCodecId(payload.videoCodec) ? payload.videoCodec : null
 
@@ -702,6 +718,7 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
         state: {
           ...state,
           transmissions,
+          mediaCuts: withoutKeys(state.mediaCuts, [transmission.txId]),
           selfWatchingTxId: stoppedWatched ? null : state.selfWatchingTxId
         },
         effects: [
@@ -756,6 +773,29 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
       }
     }
 
+    case 'MEDIA_CUT': {
+      if (!senderIsMember) return rejectFrom(state, from, senderIsMember, 'MEDIA_CUT')
+      const { txId, reason } = message.payload
+      const transmission = state.transmissions[txId]
+      // So o transmissor DAQUELE txId corta a copia (5c regra 3).
+      if (!transmission || transmission.peerId !== from) {
+        return {
+          state,
+          effects: [
+            {
+              kind: 'log',
+              level: 'warn',
+              text: transmission
+                ? `MEDIA_CUT rejeitado (remetente ${from} nao e o transmissor de ${txId})`
+                : `MEDIA_CUT de transmissao desconhecida (${txId})`,
+              counter: transmission ? 'reject:MEDIA_CUT' : 'ignore:MEDIA_CUT_unknown_tx'
+            }
+          ]
+        }
+      }
+      return { state: { ...state, mediaCuts: { ...state.mediaCuts, [txId]: reason } }, effects: [] }
+    }
+
     case 'LEAVE': {
       if (!senderIsMember) return { state, effects: [] }
       const effects: Effect[] = [{ kind: 'closeConnection', peerId: from }]
@@ -801,7 +841,12 @@ function rejectFrom(
   type: string
 ): ReducerResult {
   const effects: Effect[] = [
-    { kind: 'log', level: 'warn', text: `${type} rejeitado (remetente ${from} nao autorizado)` }
+    {
+      kind: 'log',
+      level: 'warn',
+      text: `${type} rejeitado (remetente ${from} nao autorizado)`,
+      counter: `reject:${type}`
+    }
   ]
   if (!senderIsMember) effects.push({ kind: 'closeConnection', peerId: from })
   return { state, effects }
@@ -1666,6 +1711,8 @@ function applyLocalWatching(state: RoomState, event: LocalWatchingEvent): Reduce
   return {
     state: {
       ...state,
+      // Voltar a assistir um txId cortado limpa o aviso de corte dele.
+      mediaCuts: event.txId === null ? state.mediaCuts : withoutKeys(state.mediaCuts, [event.txId]),
       selfWatchingTxId: event.txId,
       watching: { ...state.watching, [state.selfPeerId]: event.txId }
     },

@@ -40,7 +40,13 @@ import {
 import type { PointerOverlayFrame } from '@shared/ipc'
 import { colorOfSlot, resolvePersonSlots } from '@shared/person-colors'
 import type { ProtocolMessage } from '@shared/protocol'
-import { nicknameOf, viewerPeerIdsOf, type RoomState } from '../core/room-state'
+import {
+  findMember,
+  isMobileMember,
+  nicknameOf,
+  viewerPeerIdsOf,
+  type RoomState
+} from '../core/room-state'
 
 /** Tolerancia de subpixel: abaixo disso a posicao conta como a MESMA (RF-30). */
 const POINT_EPSILON = 0.0005
@@ -344,6 +350,8 @@ export class CursorHub {
     if (!state) return
     // (1) remetente no roster
     if (!state.members.some((member) => member.peerId === from)) return this.countDrop(from)
+    // (1b) celular nunca envia ponteiro (RF-A18): descarte contado, sem log por msg
+    if (isMobileMember(findMember(state, from))) return this.countDrop(from)
     // (2) a transmissao existe
     const transmission = state.transmissions[txId]
     if (!transmission) return this.countDrop(from)
@@ -387,6 +395,7 @@ export class CursorHub {
     // ser aceito justamente quando o remetente ja parou de assistir (RF-18) ou
     // quando o toggle ja desligou.
     if (!state.members.some((member) => member.peerId === from)) return this.countDrop(from)
+    if (isMobileMember(findMember(state, from))) return this.countDrop(from)
     if (!state.transmissions[txId]) return this.countDrop(from)
     if (!this.selfParticipatesIn(state, txId)) return this.countDrop(from)
     if (from === state.selfPeerId) return this.countDrop(from)

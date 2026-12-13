@@ -355,6 +355,36 @@ describe('cursor-hub / matriz 5c no recebimento', () => {
     expect(cursorHub.debugSnapshot()).toEqual({})
   })
 
+  it('celular nunca envia ponteiro: MOVE e END de membro mobile sao descartados e CONTADOS (7.3)', () => {
+    const state = roomState('Joao', 'A')
+    const mobile: RoomState = {
+      ...state,
+      members: state.members.map((entry) =>
+        entry.peerId === 'Bruna' ? { ...entry, clientKind: 'mobile' } : entry
+      )
+    }
+    attachAsJoao(mobile)
+    const drops = (): number =>
+      (cursorHub as unknown as { dropCounters: Map<string, { count: number }> }).dropCounters.get(
+        'Bruna'
+      )?.count ?? 0
+    cursorHub.applyRemote('Bruna', move('A', 0.3, 0.4))
+    expect(cursorHub.debugSnapshot()).toEqual({})
+    expect(drops()).toBe(1)
+    cursorHub.applyRemote('Bruna', end('A'))
+    expect(drops()).toBe(2)
+    // Controle: clientKind desconhecido vale como desktop e passa.
+    cursorHub.reset()
+    attachAsJoao({
+      ...state,
+      members: state.members.map((entry) =>
+        entry.peerId === 'Bruna' ? { ...entry, clientKind: 'tablet' } : entry
+      )
+    })
+    cursorHub.applyRemote('Bruna', move('A', 0.3, 0.4))
+    expect(cursorHub.debugSnapshot()['A']).toHaveLength(1)
+  })
+
   it('CURSOR_END de quem nunca mandou posicao e no-op', () => {
     attachAsJoao()
     expect(() => cursorHub.applyRemote('Bruna', end('A'))).not.toThrow()

@@ -1210,6 +1210,7 @@ export class Session {
           this.rttByPeer.delete(effect.peerId)
           break
         case 'log':
+          if (effect.counter !== undefined) this.countEffect(effect.counter)
           if (effect.level === 'warn') console.warn('[room]', effect.text)
           else console.info('[room]', effect.text)
           break
