@@ -375,6 +375,36 @@ export class Session {
     this.peerManager.debugDropSignaling(target)
   }
 
+  /** Diagnostico: disca pelo caminho do mesh para `peerId` (ver `__zoiDebug`). */
+  debugDial(peerId: string): boolean {
+    if (this.state.phase !== 'active') return false
+    this.dial(peerId)
+    return true
+  }
+
+  /** Diagnostico: roster, transmissoes e links do mesh (ver `__zoiDebug`). */
+  debugRoomSummary(): {
+    phase: string
+    selfPeerId: string
+    members: { peerId: string; nickname: string; meshOpen: boolean }[]
+    transmissions: { txId: string; peerId: string; status: string }[]
+  } {
+    return {
+      phase: this.state.phase,
+      selfPeerId: this.state.selfPeerId,
+      members: this.state.members.map((member) => ({
+        peerId: member.peerId,
+        nickname: member.nickname,
+        meshOpen: this.mesh.isOpen(member.peerId)
+      })),
+      transmissions: Object.values(this.state.transmissions).map((transmission) => ({
+        txId: transmission.txId,
+        peerId: transmission.peerId,
+        status: transmission.status
+      }))
+    }
+  }
+
   setMediaHooks(hooks: MediaHooks): void {
     this.mediaHooks = hooks
   }
@@ -1253,6 +1283,12 @@ if (typeof window !== 'undefined') {
     health: () => session.getHealth(),
     codecs: () => describeCodecProbe(),
     codecRoom: () => session.getState().decodeCapabilities,
+    // Sonda de portas: resumo da sala para registrar a evidencia de uma parada
+    // de cenario (quem esta no roster, quais transmissoes e quais links abertos).
+    roomSummary: () => session.debugRoomSummary(),
+    // Sonda de portas (M3, S1): disca pelo MESMO caminho do mesh para um peerId
+    // qualquer (inexistente no teste). So dentro de sala.
+    dial: (peerId: string): boolean => session.debugDial(peerId),
     // Sonda de portas (M1): sobe e derruba um member peer sem sala, so fora de
     // sala (dentro dela o `reset` derrubaria a sessao do usuario).
     memberPeerCycle: async (): Promise<boolean> => {

@@ -13,13 +13,16 @@ import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, test } from '@playwright/test'
 import {
+  backToHome,
   closeInstance,
   createRoom,
   expectRoster,
   joinRoom,
   launchInstance,
   leaveRoom,
+  moderate,
   pace,
+  participantCard,
   signalingIsReachable,
   startTransmission,
   stopTransmission,
@@ -123,6 +126,23 @@ async function probedCycle(
   await leaveRoom(probed)
 }
 
+/**
+ * Evidencia de uma parada no meio de um cenario: todas as linhas de console de
+ * cada instancia, o resumo da sala de cada uma (`__zoiDebug.roomSummary`) e o
+ * censo, gravados em `test-results/net-probe/<nome>.json`.
+ */
+async function dumpStall(name: string, instances: ZoiInstance[]): Promise<void> {
+  const dump: Record<string, unknown> = {}
+  for (const instance of instances) {
+    const summary = await instance.page
+      .evaluate('window.__zoiDebug?.roomSummary?.() ?? null')
+      .catch((error: unknown) => `falha: ${String(error)}`)
+    const census = await readNetCensus(instance).catch(() => null)
+    dump[instance.label] = { summary, census, consoleLines: instance.consoleLines }
+  }
+  writeSeries(name, dump)
+}
+
 /** Tenta entrar `attempts` vezes num codigo que deve FALHAR, pela UI real. */
 async function failJoins(probed: ZoiInstance, code: string, attempts: number): Promise<void> {
   const { page } = probed
@@ -224,7 +244,12 @@ test.describe('sonda de portas (D19)', () => {
     const record = (): void =>
       writeSeries('cycle', { home, homeUdp, inRoom, afterWarmUp, afterWarmUpUdp, base, series })
     for (let cycle = 1; cycle <= CYCLES; cycle++) {
-      await probedCycle(probed, code, [OWNER, SECOND_TX, PROBED])
+      try {
+        await probedCycle(probed, code, [OWNER, SECOND_TX, PROBED])
+      } catch (error) {
+        await dumpStall(`cycle-stall-${cycle}`, [owner, second, probed])
+        throw error
+      }
       const after = await settledSnapshot(probed)
       logPoint('ciclo', `apos-${cycle}`, after)
       series.push(after)
@@ -408,4 +433,149 @@ test.describe('sonda de portas (D19)', () => {
     )
     writeSeries('m2', { base, at5, at60, afterClose })
   })
+
+  // --- M3: cenarios dirigidos dos suspeitos S1-S4 ----------------------------
+  // Regra de decisao (SPEC Feature 5.1): acumula = valor acomodado ao fim do
+  // cenario > base em 2 de 3 repeticoes, em qualquer bucket do criterio.
+
+  test('S1: discar para peerId inexistente repetidas vezes', async () => {
+    test.setTimeout(20 * 60_000)
+    const code = uniqueRoomCode('leak-s1')
+    const owner = await open('A', OWNER)
+    const probed = await open('B', PROBED)
+    await createRoom(owner, code)
+    await joinRoom(probed, code)
+    await waitGhostFreeRoster([owner, probed], 2)
+
+    const repeats: DirectedPoint[] = []
+    for (let repeat = 1; repeat <= DIRECTED_REPEATS; repeat++) {
+      const base = await settledSnapshot(probed)
+      for (let dial = 0; dial < S1_DIALS; dial++) {
+        const target = `zoi-missing-${Date.now().toString(36)}-${repeat}-${dial}`
+        const ran = await probed.page.evaluate(`window.__zoiDebug.dial(${JSON.stringify(target)})`)
+        expect(ran, 'dial so roda dentro de sala').toBe(true)
+      }
+      // `peer-unavailable` chega pela sinalizacao em poucos segundos.
+      await new Promise((resolve) => setTimeout(resolve, 10_000))
+      const after = await settledSnapshot(probed)
+      logPoint('s1', `base-${repeat}`, base)
+      logPoint('s1', `apos-${repeat}`, after)
+      repeats.push({ repeat, base, after })
+      writeSeries('s1', { repeats })
+    }
+    recordVerdict('s1', repeats)
+  })
+
+  test('S2: kick de membro com o link do mesh ainda em corrida', async () => {
+    test.setTimeout(20 * 60_000)
+    const code = uniqueRoomCode('leak-s2')
+    const owner = await open('A', OWNER)
+    const visitor = await open('D', VISITOR)
+    await createRoom(owner, code)
+
+    const repeats: DirectedPoint[] = []
+    for (let repeat = 1; repeat <= DIRECTED_REPEATS; repeat++) {
+      const base = await settledSnapshot(owner)
+      await joinRoom(visitor, code)
+      // Expulsa assim que o card aparece: os links do mesh ainda estao na
+      // janela de corrida (MESH_RACE_GRACE_MS).
+      await expect(participantCard(owner, VISITOR)).toHaveCount(1, { timeout: TIMEOUTS.room })
+      await moderate(owner, VISITOR, 'kick')
+      await backToHome(visitor)
+      await waitGhostFreeRoster([owner], 1)
+      const after = await settledSnapshot(owner)
+      logPoint('s2', `A-base-${repeat}`, base)
+      logPoint('s2', `A-apos-${repeat}`, after)
+      repeats.push({ repeat, base, after })
+      writeSeries('s2', { repeats })
+    }
+    recordVerdict('s2', repeats)
+  })
+
+  test('S3: 10 entradas seguidas do mesmo candidato', async () => {
+    test.setTimeout(30 * 60_000)
+    const code = uniqueRoomCode('leak-s3')
+    const owner = await open('A', OWNER)
+    const visitor = await open('D', VISITOR)
+    await createRoom(owner, code)
+
+    const repeats: DirectedPoint[] = []
+    for (let repeat = 1; repeat <= DIRECTED_REPEATS; repeat++) {
+      const base = await settledSnapshot(owner)
+      for (let entry = 0; entry < S3_ENTRIES; entry++) {
+        await joinRoom(visitor, code)
+        await leaveRoom(visitor)
+      }
+      await waitGhostFreeRoster([owner], 1)
+      const after = await settledSnapshot(owner)
+      logPoint('s3', `A-base-${repeat}`, base)
+      logPoint('s3', `A-apos-${repeat}`, after)
+      repeats.push({ repeat, base, after })
+      writeSeries('s3', { repeats })
+    }
+    recordVerdict('s3', repeats)
+  })
+
+  test('S4: sair com 2 conexoes ativas para o mesmo par', async () => {
+    test.setTimeout(20 * 60_000)
+    const code = uniqueRoomCode('leak-s4')
+    const owner = await open('A', OWNER)
+    const probed = await open('B', PROBED)
+    await createRoom(owner, code)
+    await startTransmission(owner)
+
+    const repeats: DirectedPoint[] = []
+    for (let repeat = 1; repeat <= DIRECTED_REPEATS; repeat++) {
+      const base = await settledSnapshot(probed)
+      await joinRoom(probed, code)
+      await waitGhostFreeRoster([owner, probed], 2)
+      // B transmite: com A, B tem o link do mesh + a chamada de saida + a de
+      // entrada da transmissao de A (2+ conexoes por peerId).
+      await startTransmission(probed)
+      await watchTransmissionOf(probed, OWNER)
+      await backToGrid(probed)
+      await leaveRoom(probed)
+      const after = await settledSnapshot(probed)
+      logPoint('s4', `B-base-${repeat}`, base)
+      logPoint('s4', `B-apos-${repeat}`, after)
+      repeats.push({ repeat, base, after })
+      writeSeries('s4', { repeats })
+    }
+    recordVerdict('s4', repeats)
+  })
 })
+
+/** Repeticoes por cenario dirigido (regra "2 de 3"). */
+const DIRECTED_REPEATS = 3
+/** Discagens para peerId inexistente por repeticao (S1). */
+const S1_DIALS = 10
+/** Entradas seguidas do mesmo candidato por repeticao (S3). */
+const S3_ENTRIES = 10
+
+interface DirectedPoint {
+  repeat: number
+  base: SettledSnapshot
+  after: SettledSnapshot
+}
+
+/**
+ * Veredito pela regra escrita: acumula se, em 2 de 3 repeticoes, algum bucket
+ * do criterio ficou acima da base. Registra e loga; NAO falha o teste (o
+ * vermelho aqui e o resultado da medicao, decidido na Sprint 5).
+ */
+function recordVerdict(scenario: string, repeats: DirectedPoint[]): void {
+  const above = repeats.filter(({ base, after }) =>
+    CRITERION_KEYS.some((key) => after[key] > base[key])
+  ).length
+  const verdict = above >= 2 ? 'acumula' : 'nao acumula'
+  console.log(`[net-probe] ${scenario}: ${verdict} (${above}/${repeats.length} acima da base)`)
+  writeSeries(`${scenario}-verdict`, {
+    verdict,
+    above,
+    repeats: repeats.map(({ repeat, base, after }) => ({
+      repeat,
+      base: pick(base),
+      after: pick(after)
+    }))
+  })
+}

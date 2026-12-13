@@ -107,13 +107,55 @@ Valores acomodados ao fim de cada rodada, depois do roster sem fantasma:
 - Ciclo 2: o teste parou antes de medir. B entrou de novo na sala mas a miniatura da transmissao de A nao apareceu em 90 s (`stream-thumb` de "Pontin" com contagem 0). Nao investigado nesta sessao; ver nota no CHECKLIST.
 - Repeticao (16:23-16:25): base igual (udp 1, rtcAlive 0, wsAlive 0; endpoints apos o warmUp: `0.0.0.0:49652` e `0.0.0.0:5353`); ciclo 1 e ciclo 2 iguais a base em udp/rtcAlive/wsAlive (ciclo 2 com udpMdns 1); no ciclo 3 a MESMA parada: miniatura da transmissao de A ausente por 90 s depois de B entrar de novo. Ou seja, o cenario de ciclo NAO completou 10 ciclos em 2 de 2 execucoes; ate onde mediu, nao acumulou. Se e defeito do app ou do roteiro e INCONCLUSIVO (nao investigado).
 
-#### M4 - UDP persistente apos o primeiro uso de WebRTC (PARCIAL)
+##### Investigacao da parada (sessao 2, 2026-12-13)
 
-- Home antes de qualquer WebRTC: udp 0 em todas as leituras; udpMdns oscila 0/1 (ja antes do WebRTC).
-- Apos o warmUp: udp 1 (1 endpoint efemero `0.0.0.0:<porta>`), constante nos ciclos 1-2 das duas execucoes; udpMdns 0/1 oscilando.
-- M1 mostrou udp 1-2 SEM WebRTC (so member peer), entao esse endpoint pode nao ser de WebRTC.
-- Decisao: AINDA NAO aplicada. A regra pede a base estabilizada em 3 repeticoes e a medida "apos 3 ciclos"; o ciclo nunca chegou ao 3o ciclo medido. Por enquanto: `udpMdns` fica FORA do criterio (oscila ja na Home sem WebRTC) e a base N continua medida apos o warmUp (padrao). Pendente para o proximo agente.
+Instrumentacao nova: em caso de parada o cenario grava `test-results/net-probe/cycle-stall-<n>.json` com TODAS as linhas de console das 3 instancias, o `__zoiDebug.roomSummary()` de cada uma (fase, roster com `meshOpen` por par, transmissoes conhecidas) e o censo.
 
-#### M3 - suspeitos S1-S4 e C1-C4: PENDENTE
+Execucoes desta sessao (mesmo roteiro, sem nenhum conserto no app):
 
-Os cenarios dirigidos (S1 dial a peerId inexistente, S2 kick em corrida, S3 10 entradas do mesmo candidato, S4 sair com 2 conexoes para o mesmo par) NAO foram escritos nesta sessao. Nenhum item foi declarado causa do sintoma de campo.
+| Execucao | Ciclos pedidos | Resultado | Valores (udp / rtcAlive / wsAlive) |
+|---|---|---|---|
+| 3 | 6 | 6/6 completos | base 1/0/0; ciclos 1-6 todos 1/0/0 |
+| 4 | 10 | PAROU no ciclo 10 (11o ingresso de B contando o warmUp) | base 1/0/0; ciclos 1-9 todos 1/0/0 |
+| 4 (retry do Playwright) | 10 | 10/10 completos | base 1/0/0; ciclos 1-10 todos 1/0/0 |
+
+Evidencia da parada da execucao 4 (`cycle-stall-10.json`), lida DEPOIS dos 90 s de espera:
+- B: fase `active`, roster com A, C e B, `meshOpen: true` para A e para C, mas `transmissions` so tem a de A (`8a22dc86`); a de C (`b6f90764`) NAO existe no estado de B. A e C conhecem as duas transmissoes.
+- Console de B no ultimo ingresso: recebe e decodifica a midia de A normalmente; recebe 2 chamadas de midia de C e descarta as duas com `[media] chamada sem TX_START correspondente descartada (b6f90764...)` (espera de `CALL_METADATA_WAIT_MS` vencida).
+- Console de C: os DOIS links do mesh com B (`mesh-out` e `mesh-in`) chegam a `connected` (corrida das duas direcoes) e C faz 2 `media-out` para B; nao ha linha de erro de envio.
+- Desta vez quem parou foi a troca para Tx C (a de A apareceu); nas 2 execucoes da sessao 1 foi a de A. Ou seja: a transmissao de QUALQUER par pode faltar, e o sintoma e sempre "o TX_START daquele par nao chegou ao recem chegado".
+
+Conclusao (fato): e defeito do APP, nao do roteiro. O roteiro espera 90 s por algo que o app nunca entrega: o recem chegado fica com o par no roster, mesh aberto, chamada de midia chegando, e sem o TX_START (o app nao reanuncia; a chamada e descartada e a transmissao nunca aparece). Isso e visivel para o usuario (uma transmissao em andamento nao aparece para quem entra) e acontece de vez em quando nesta maquina: 3 paradas em 36 ingressos de B no cenario de ciclo (5 execucoes, sessoes 1 e 2) e mais 1 na 1a tentativa do S4 (sala so com A e B).
+
+Mecanismo (HIPOTESE, nao comprovada): o TX_START de boas vindas sai por `session.sendTo` -> `Mesh.send` no instante do `onMemberJoined`; com as DUAS direcoes do mesh abrindo quase juntas, o remetente pode ter escrito a mensagem no link que ele promoveu primeiro e que depois o OUTRO lado descarta pelo desempate (`handleLinkOpen` -> `discard` -> `close()`), perdendo a mensagem; nao ha reenvio. Nao verificado com log de mesh (o mesh nao loga promocao/descarte).
+
+Coberto pelos consertos do SPEC? NAO. C1/C1b/C1c (Sprint 2) tratam chamadas de midia sem resposta, C2 (3.2) so muda o fechamento LOCAL do link (`close`/`closeAll`), C3/C4 nao tocam no mesh em sala. Nenhum item das Sprints 2-3 entrega de novo uma mensagem perdida na corrida. Registrado em "Bugs found" do CHECKLIST como BLOQUEIO do portao D19 (o cenario de ciclo, AC-B01, nao completa 10 ciclos de forma confiavel por causa disso). Nao consertado (fora do SPEC).
+
+Ate onde mediu (29 ciclos medidos nas 3 execucoes), o ciclo NAO acumula: udp 1, rtcAlive 0, wsAlive 0 em todos.
+
+#### M4 - UDP persistente apos o primeiro uso de WebRTC
+
+- Home antes de qualquer WebRTC: udp 0 em todas as leituras (5 execucoes); udpMdns oscila 0/1 ja na Home, antes de qualquer WebRTC.
+- Apos o warmUp, nas 3 execucoes da sessao 2: udp 1 (1 endpoint efemero `0.0.0.0:<porta>`, porta diferente a cada execucao: 59005, 55519, ...), e esse valor ficou CONSTANTE em todos os ciclos medidos depois (6, 9 e 10 ciclos; 25 leituras, todas udp 1). udpMdns 0, 1 ou 2 sem tendencia (ex.: base 2 e ciclos 0/1 na mesma execucao).
+- Decisao (regra do SPEC): base estabilizada em 3 repeticoes (udp 1 nas 3) e o socket que aparece no primeiro uso fica constante apos 3 ciclos -> e RECURSO PERSISTENTE, nao vazamento: a base N e medida SO depois do `warmUp` (padrao ja aplicado na spec) e o endpoint e registrado como persistente. `udpMdns` (5353) fica FORA do criterio D19 (oscila na Home sem WebRTC e nao cresce com os ciclos); o bucket `udp` do criterio ja exclui a 5353.
+
+#### M3 - suspeitos S1-S4 (cenarios dirigidos, antes de qualquer conserto)
+
+Spec: `net-leak.spec.ts`, testes `S1:`..`S4:`; 3 repeticoes cada, base acomodada antes de cada repeticao; series em `test-results/net-probe/s<n>.json` e `s<n>-verdict.json`. Regra: acumula = algum bucket do criterio (udp, tcpOther, rtcAlive, wsAlive) acima da base em 2 de 3 repeticoes. Gancho novo `__zoiDebug.dial(peerId)` (so em sala) para o S1; `__zoiDebug.roomSummary()` para evidencia de parada.
+
+Execucao de 2026-12-13 16:31-16:42 (sem nenhum conserto no app), valores acomodados (udp / rtcAlive / wsAlive):
+
+| Suspeito | Medido | Rep 1 base -> apos | Rep 2 base -> apos | Rep 3 base -> apos | Acima da base | Veredito |
+|---|---|---|---|---|---|---|
+| S1 - 10 discagens do mesh para peerId inexistente (B em sala com A) | B | 5/1/1 -> 45/11/1 | 45/11/1 -> 84/21/1 | 84/21/1 -> 124/31/1 | 3/3 | ACUMULA |
+| S2 - kick do visitante assim que o card aparece (links do mesh na janela de corrida) | A (dono) | 1/0/2 -> 1/0/2 | 1/0/2 -> 1/0/2 | 0/0/2 -> 0/0/2 | 0/3 | nao acumula |
+| S3 - 10 entradas e saidas seguidas do mesmo candidato | A (dono) | 1/0/2 -> 0/0/2 | 0/0/2 -> 0/0/2 | 0/0/2 -> 0/0/2 | 0/3 | nao acumula |
+| S4 - B transmite com A transmitindo (mesh + chamada de saida + chamada de entrada para o mesmo par) e sai | B (de volta a Home) | 0/0/0 -> 1/0/0 | 1/0/0 -> 1/0/0 | 1/0/0 -> 1/0/0 | 1/3 | nao acumula |
+
+- S1: cada discagem para um peerId que nao existe deixa 1 `RTCPeerConnection` vivo e ~4 UDP (exatamente +10 PCs e +39/40 UDP por 10 discagens, sem nenhuma devolucao). O PeerJS emite `peer-unavailable` (`ERROR PeerJS: Could not connect to peer zoi-missing-...`) e nada fecha a DataConnection: `handlePeerUnavailable` (session.ts) so trata peerId de membro do roster. Conserto previsto na Feature 5.1 (fechar a DataConnection daquele par no `peer-unavailable`), aplicado SO na Sprint 5 pela regra.
+- S4: o unico "acima" (rep 1: udp 0 -> 1) e o endpoint persistente do primeiro uso de WebRTC (M4): B nao tinha warmUp nesse cenario. Nas reps 2 e 3 volta exatamente a base. rtcAlive e wsAlive voltaram a 0 nas 3.
+- S2/S3: o dono volta exatamente a base (o udp do dono caiu de 1 para 0 em algumas leituras: socket persistente que o Chromium recolheu; nunca acima).
+- Ocorrencia extra do defeito de "TX_START perdido" (ver Ciclo): na 1a tentativa do S4 (sala so com A e B) a miniatura da transmissao de A nao apareceu para B em 90 s; o retry do Playwright completou. Total na sessao 2: 2 paradas (ciclo e S4).
+- C1, C1b, C1c, C2, C3, C4: a linha de base deles e a do churn (sessao 1: ~+1 rtcAlive e +4 udp por rodada em A e B) e a da entrada falha (wsAlive 1 na Home). O efeito de cada conserto e medido re-rodando o churn depois de cada um (registro na secao "Depois dos consertos").
+
+Nenhum item foi declarado causa do sintoma de campo.
