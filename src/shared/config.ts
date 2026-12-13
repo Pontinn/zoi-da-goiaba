@@ -113,6 +113,17 @@ export const CODEC_MEMBER_GRACE_MS = 6_000
 export const CALL_METADATA_WAIT_MS = 5_000
 
 /**
+ * Prazo para uma chamada de midia de SAIDA ser respondida. Janela legitima: o
+ * espectador espera ate `CALL_METADATA_WAIT_MS` (5 s) pelo TX_START antes de
+ * atender, mais o trajeto da resposta pela sinalizacao publica. 15 s = 5 s +
+ * margem de 10 s. Sem resposta depois disso a chamada e fechada (porta liberada).
+ */
+export const OUTGOING_ANSWER_TIMEOUT_MS = 15_000
+
+/** Mesmo raciocinio para a chamada reversa (pull): o transmissor atende na hora. */
+export const PULL_ANSWER_TIMEOUT_MS = 15_000
+
+/**
  * Diagnostico de ICE. A `peerConnection` de um objeto do PeerJS pode demorar
  * alguns ticks para existir, entao a observacao espera por ela antes de desistir
  * (40 x 250ms = 10s, a mesma ordem de grandeza do resto do ingresso).

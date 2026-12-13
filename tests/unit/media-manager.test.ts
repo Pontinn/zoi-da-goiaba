@@ -9,7 +9,8 @@ import {
   CODEC_CPU_WARMUP_SAMPLES,
   CODEC_MAX_DOWNGRADES,
   CODEC_MEMBER_GRACE_MS,
-  MEDIA_STALL_TIMEOUT_MS
+  MEDIA_STALL_TIMEOUT_MS,
+  OUTGOING_ANSWER_TIMEOUT_MS
 } from '@shared/config'
 import type { VideoCodecId } from '@shared/codecs'
 import type { MediaConnection } from 'peerjs'
@@ -1899,5 +1900,104 @@ describe('media-manager / modo nitidez', () => {
     expect(() => harness.manager.setSharpnessMode(true)).not.toThrow()
     expect(harness.manager.isSharpnessMode()).toBe(true)
     harness.manager.teardown()
+  })
+})
+
+describe('media-manager / prazo de atendimento da chamada de saida (C1, AC-B04/AC-B10)', () => {
+  beforeEach(() => {
+    failureNotices.length = 0
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Transmissor "me" com uma chamada de saida para "dono" ainda sem resposta. */
+  function transmittingWithOffer(): { manager: MediaManager; dialed: OutgoingRecord[] } {
+    const dialed: OutgoingRecord[] = []
+    const { manager } = pullingManager(stateTransmittingLocally(), dialed)
+    ;(manager as unknown as { local: unknown }).local = {
+      txId: 'tx9',
+      presetId: 'p720_30',
+      sourceId: 'screen:0',
+      sourceLabel: 'Tela 1',
+      sourceKind: 'screen',
+      hasAudio: false,
+      stream: new FakeOutStream(['video'])
+    }
+    ;(manager as unknown as { callPeer(peerId: string): void }).callPeer('dono')
+    const pc = dialed[0]?.call.peerConnection
+    if (!pc) throw new Error('a chamada de saida deveria existir')
+    pc.signalingState = 'have-local-offer'
+    return { manager, dialed }
+  }
+
+  function outgoingCount(manager: MediaManager): number {
+    return (manager as unknown as { outgoingCalls: Map<string, unknown> }).outgoingCalls.size
+  }
+
+  it('chamada sem resposta depois do prazo e fechada e sai do mapa', () => {
+    const { manager, dialed } = transmittingWithOffer()
+    vi.advanceTimersByTime(OUTGOING_ANSWER_TIMEOUT_MS)
+    expect(dialed[0]?.call.closed).toBe(true)
+    expect(outgoingCount(manager)).toBe(0)
+    // Nao rechama ninguem.
+    expect(dialed).toHaveLength(1)
+  })
+
+  it('dentro da janela legitima a chamada sem resposta continua aberta (RF-B20)', () => {
+    const { manager, dialed } = transmittingWithOffer()
+    // Espectador esperando o TX_START (5 s) e a resposta ainda em transito.
+    vi.advanceTimersByTime(OUTGOING_ANSWER_TIMEOUT_MS - 100)
+    expect(dialed[0]?.call.closed).toBe(false)
+    expect(outgoingCount(manager)).toBe(1)
+  })
+
+  it('resposta que chega aos 14,9 s mantem a chamada depois do prazo', () => {
+    const { manager, dialed } = transmittingWithOffer()
+    vi.advanceTimersByTime(OUTGOING_ANSWER_TIMEOUT_MS - 100)
+    const pc = dialed[0]?.call.peerConnection
+    if (pc) pc.signalingState = 'stable'
+    vi.advanceTimersByTime(1_000)
+    expect(dialed[0]?.call.closed).toBe(false)
+    expect(outgoingCount(manager)).toBe(1)
+  })
+
+  it('pull que substitui a chamada antes do prazo nunca e fechado por ele (RF-B14)', () => {
+    const { manager } = transmittingWithOffer()
+    const pull = new FakeCall('dono', { txId: 'tx9', pull: true }, new FakePeerConnection())
+    pull.peerConnection!.signalingState = 'have-local-offer'
+    call(manager, pull)
+    vi.advanceTimersByTime(OUTGOING_ANSWER_TIMEOUT_MS * 2)
+    expect(pull.closed).toBe(false)
+    expect(outgoingCount(manager)).toBe(1)
+  })
+
+  it('PC ja fechado (peerConnection null) e tratado como respondido', () => {
+    const { manager, dialed } = transmittingWithOffer()
+    const record = dialed[0]
+    if (!record) throw new Error('a chamada de saida deveria existir')
+    ;(record.call as unknown as { peerConnection: null }).peerConnection = null
+    vi.advanceTimersByTime(OUTGOING_ANSWER_TIMEOUT_MS)
+    expect(record.call.closed).toBe(false)
+    expect(outgoingCount(manager)).toBe(1)
+  })
+
+  it('parar a transmissao antes do prazo limpa o timer', () => {
+    const { manager } = transmittingWithOffer()
+    const session = (manager as unknown as { session: Record<string, unknown> }).session
+    session['announceTransmissionStop'] = () => {}
+    const before = vi.getTimerCount()
+    manager.stopTransmission('manual')
+    expect(outgoingCount(manager)).toBe(0)
+    expect(vi.getTimerCount()).toBe(before - 1)
+  })
+
+  it('teardown antes do prazo limpa o timer', () => {
+    const { manager } = transmittingWithOffer()
+    const before = vi.getTimerCount()
+    manager.teardown()
+    expect(vi.getTimerCount()).toBe(before - 1)
   })
 })

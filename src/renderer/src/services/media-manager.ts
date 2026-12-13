@@ -18,7 +18,8 @@ import {
   CODEC_MEMBER_GRACE_MS,
   ICE_ATTACH_MAX_ATTEMPTS,
   ICE_ATTACH_RETRY_INTERVAL_MS,
-  MEDIA_STALL_TIMEOUT_MS
+  MEDIA_STALL_TIMEOUT_MS,
+  OUTGOING_ANSWER_TIMEOUT_MS
 } from '@shared/config'
 import type { AudioExclusionUnavailableReason, ZoiApi } from '@shared/ipc'
 import { PRESETS } from '@shared/presets'
@@ -190,6 +191,8 @@ export function createDummyStream(): PullStream | null {
 interface OutgoingCall {
   call: MediaConnection
   disposeIce: () => void
+  /** Prazo de atendimento (C1); `null` em chamada ja atendida (pull). */
+  answerTimer: ReturnType<typeof setTimeout> | null
 }
 
 /**
@@ -601,10 +604,7 @@ export class MediaManager implements MediaHooks {
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
 
-    for (const outgoing of this.outgoingCalls.values()) {
-      outgoing.disposeIce()
-      outgoing.call.close()
-    }
+    for (const outgoing of this.outgoingCalls.values()) this.disposeOutgoing(outgoing)
     this.outgoingCalls.clear()
     transmission.stream.getTracks().forEach((track) => track.stop())
     transmission.stopAudioExclusion?.()
@@ -713,7 +713,11 @@ export class MediaManager implements MediaHooks {
       )
       this.outgoingCalls.set(peerId, {
         call,
-        disposeIce: observePeerJsIce(call, `media-out:${shortPeerId(peerId)}`)
+        disposeIce: observePeerJsIce(call, `media-out:${shortPeerId(peerId)}`),
+        answerTimer: setTimeout(
+          () => this.expireUnanswered(peerId, call),
+          OUTGOING_ANSWER_TIMEOUT_MS
+        )
       })
       call.on('close', () => {
         if (this.outgoingCalls.get(peerId)?.call === call) this.closeOutgoing(peerId)
@@ -727,14 +731,37 @@ export class MediaManager implements MediaHooks {
     }
   }
 
+  /**
+   * Prazo de atendimento vencido (C1). Fecha SO se a chamada ainda for a deste
+   * par (uma substituida por pull ou rechamada nunca e tocada, RF-B14) e se ela
+   * de fato nao foi respondida: oferta local sem descricao remota.
+   */
+  private expireUnanswered(peerId: string, call: MediaConnection): void {
+    const outgoing = this.outgoingCalls.get(peerId)
+    if (outgoing?.call !== call) return
+    outgoing.answerTimer = null
+    if (call?.peerConnection?.signalingState !== 'have-local-offer') return
+    console.warn(
+      `[media] chamada para ${shortPeerId(peerId)} sem resposta em ${OUTGOING_ANSWER_TIMEOUT_MS}ms; fechada`
+    )
+    this.closeOutgoing(peerId)
+  }
+
+  /** Solta o canal de saida (prazo, diagnostico e a chamada em si). */
+  private disposeOutgoing(outgoing: OutgoingCall): void {
+    if (outgoing.answerTimer !== null) clearTimeout(outgoing.answerTimer)
+    outgoing.answerTimer = null
+    outgoing.disposeIce()
+    outgoing.call.close()
+  }
+
   /** Encerra a chamada de saida de um par e o diagnostico dela. */
   private closeOutgoing(peerId: string): void {
     const outgoing = this.outgoingCalls.get(peerId)
     this.codecLogState.delete(peerId)
     if (!outgoing) return
     this.outgoingCalls.delete(peerId)
-    outgoing.disposeIce()
-    outgoing.call.close()
+    this.disposeOutgoing(outgoing)
   }
 
   /**
@@ -977,7 +1004,9 @@ export class MediaManager implements MediaHooks {
     this.closeOutgoing(peerId)
     this.outgoingCalls.set(peerId, {
       call,
-      disposeIce: observePeerJsIce(call, `media-pull-in:${shortPeerId(peerId)}`)
+      disposeIce: observePeerJsIce(call, `media-pull-in:${shortPeerId(peerId)}`),
+      // Atendida aqui mesmo: sem prazo de atendimento.
+      answerTimer: null
     })
     // A oferta da reversa tem m-line de video E de audio: vai a transmissao
     // inteira. Sem audio na captura (hasAudio false) o m-line de audio fica
@@ -1222,10 +1251,7 @@ export class MediaManager implements MediaHooks {
     }
     for (const call of this.incomingCalls.values()) call.close()
     this.incomingCalls.clear()
-    for (const outgoing of this.outgoingCalls.values()) {
-      outgoing.disposeIce()
-      outgoing.call.close()
-    }
+    for (const outgoing of this.outgoingCalls.values()) this.disposeOutgoing(outgoing)
     this.outgoingCalls.clear()
     this.remoteStreams.clear()
     // Saida da sala: o mapa de "visto pela primeira vez" so morre AQUI. Limpar
