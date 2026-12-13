@@ -801,3 +801,44 @@ describe('mesh / D20 reenvio da corrida e dedup por seq (5.1c)', () => {
     expect(a.sent[2]).toBe(b.sent[1])
   })
 })
+
+describe('mesh / D20 desempate divergente: o raceLog morre com a entrada (5.1d)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('WATCHING_UPDATE na corrida, link promovido fechado pelo outro lado, redial abre de novo', () => {
+    // Espectador "bbb" (preferido outgoing) promove a de entrada, que abriu primeiro.
+    const viewer = makeMesh('bbb')
+    const out = new FakeConnection('ccc', 'out')
+    const inc = new FakeConnection('ccc', 'in')
+    viewer.attach(out, 'outgoing')
+    viewer.attach(inc, 'incoming')
+    inc.fire()
+    viewer.mesh.send('ccc', {
+      type: 'WATCHING_UPDATE',
+      payload: { watchingTxId: 'tx-c' }
+    } as never)
+    expect(viewer.mesh.stats().pendingRaceLog).toBe(1)
+
+    // O outro lado escolheu a OUTRA direcao e fecha o link que o espectador promoveu.
+    inc.close()
+    expect(viewer.closes).toEqual(['ccc'])
+    // A candidata que sobrou tambem nao abre: a entrada morre com o raceLog.
+    out.close()
+    expect(viewer.mesh.has('ccc')).toBe(false)
+    expect(viewer.mesh.stats().pendingRaceLog).toBe(0)
+
+    // Redial: entrada nova e `onOpen` de novo para o mesmo par (a 5.1d reenvia ai).
+    const redial = new FakeConnection('ccc', 'redial')
+    viewer.attach(redial, 'outgoing')
+    redial.fire()
+    expect(viewer.opens).toEqual(['ccc', 'ccc'])
+    // Nada do raceLog antigo foi reenviado no link novo.
+    expect(redial.sent).toEqual([])
+  })
+})

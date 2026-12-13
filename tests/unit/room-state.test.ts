@@ -1601,6 +1601,26 @@ describe('room-state / TX_START idempotente (reanuncio de codec)', () => {
     expect(second.state.transmissions['tx2']?.videoCodec).toBe('AV1')
   })
 
+  it('D20 (RF-B22): TX_START repetido do mesmo remetente e mesmo pointers -> 0 som e 0 toast', () => {
+    const first = reduce(base(), txStart('owner', 'tx1', 'VP8')).state
+    const again = reduce(first, txStart('owner', 'tx1', 'VP8', 9_000))
+    expect(sounds(again.effects)).toEqual([])
+    expect(kinds(again.effects)).not.toContain('showToast')
+  })
+
+  it('D20 (RF-B22): WATCHING_UPDATE repetido com o mesmo valor -> 0 efeitos', () => {
+    const watching = (now: number): RoomEvent => ({
+      kind: 'MESSAGE',
+      from: 'outro',
+      now,
+      message: { type: 'WATCHING_UPDATE', payload: { watchingTxId: 'tx1' } }
+    })
+    const first = reduce(base(), watching(1_000)).state
+    const again = reduce(first, watching(2_000))
+    expect(again.effects).toEqual([])
+    expect(again.state.watching['outro']).toBe('tx1')
+  })
+
   it('txId conhecido vindo de OUTRO peer NAO vira atualizacao silenciosa', () => {
     const first = reduce(base(), txStart('owner', 'tx1', 'AV1')).state
     const forged = reduce(first, txStart('outro', 'tx1', 'VP8', 9_000))

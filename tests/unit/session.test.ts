@@ -736,3 +736,81 @@ describe('session / discagem para peerId inexistente (S1)', () => {
     session.teardown()
   })
 })
+
+describe('session / WATCHING_UPDATE atual ao par cujo link do mesh abriu (D20, 5.1d)', () => {
+  function activeSession(selfWatchingTxId: string | null): {
+    session: Session
+    sent: { to: string; type: string; payload: unknown }[]
+    open: (peerId: string) => void
+    setWatching: (txId: string | null) => void
+  } {
+    const { session } = makeSession()
+    const base = (session as unknown as { state: Record<string, unknown> }).state
+    const write = (watching: string | null): void => {
+      ;(session as unknown as { state: unknown }).state = {
+        ...(session as unknown as { state: Record<string, unknown> }).state,
+        selfWatchingTxId: watching
+      }
+    }
+    ;(session as unknown as { state: unknown }).state = {
+      ...base,
+      phase: 'active',
+      ownerPeerId: 'dono',
+      selfPeerId: SELF,
+      rosterVersion: 3,
+      members: [
+        { peerId: 'dono', installId: 'i-dono', nickname: 'Dono', joinedAt: 1, isOwner: true },
+        { peerId: SELF, installId: 'i-me', nickname: 'Eu', joinedAt: 2, isOwner: false },
+        { peerId: 'outro', installId: 'i-outro', nickname: 'Outro', joinedAt: 3, isOwner: false }
+      ]
+    }
+    write(selfWatchingTxId)
+    const mesh = (session as unknown as {
+      mesh: {
+        send(to: string, message: { type: string; payload: unknown }): void
+        broadcast(message: unknown): void
+        callbacks: { onOpen(peerId: string): void }
+      }
+    }).mesh
+    const sent: { to: string; type: string; payload: unknown }[] = []
+    vi.spyOn(mesh, 'send').mockImplementation((to, message) => {
+      sent.push({ to, type: message.type, payload: message.payload })
+    })
+    vi.spyOn(mesh, 'broadcast').mockImplementation((message) => {
+      sent.push({ to: '*', type: (message as { type: string }).type, payload: null })
+    })
+    return { session, sent, open: (peerId) => mesh.callbacks.onOpen(peerId), setWatching: write }
+  }
+
+  const watchingSent = (sent: { type: string }[]): unknown[] =>
+    sent.filter((message) => message.type === 'WATCHING_UPDATE')
+
+  it('com selfWatchingTxId: exatamente 1 WATCHING_UPDATE com o valor ATUAL, so para o par', () => {
+    const { sent, open } = activeSession('tx-a')
+    open('outro')
+    expect(watchingSent(sent)).toEqual([
+      { to: 'outro', type: 'WATCHING_UPDATE', payload: { watchingTxId: 'tx-a' } }
+    ])
+  })
+
+  it('valor mudou enquanto o par estava sem entrada: sai o novo, nunca o velho', () => {
+    const { sent, open, setWatching } = activeSession('tx-velho')
+    setWatching('tx-novo')
+    open('outro')
+    expect(watchingSent(sent)).toEqual([
+      { to: 'outro', type: 'WATCHING_UPDATE', payload: { watchingTxId: 'tx-novo' } }
+    ])
+  })
+
+  it('selfWatchingTxId null: 0 WATCHING_UPDATE', () => {
+    const { sent, open } = activeSession(null)
+    open('outro')
+    expect(watchingSent(sent)).toEqual([])
+  })
+
+  it('par fora do roster: 0 WATCHING_UPDATE', () => {
+    const { sent, open } = activeSession('tx-a')
+    open('estranho')
+    expect(watchingSent(sent)).toEqual([])
+  })
+})

@@ -2199,3 +2199,75 @@ describe('media-manager / pull recusado limpo (C1c, S7, AC-B05)', () => {
     manager.teardown()
   })
 })
+
+describe('media-manager / TX_START atual ao par cujo link do mesh abriu (D20, 5.1d)', () => {
+  beforeEach(() => {
+    failureNotices.length = 0
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  /** Transmissor com log ordenado de `sendTo`, `callPeer` e qualquer anuncio em massa. */
+  function recoveringTransmitter(roster: string[], transmitting: boolean) {
+    const events: string[] = []
+    const sent: { peerId: string; type: string }[] = []
+    const session = {
+      getState: () => stateTransmittingLocally(),
+      notifyMediaFailure: () => {},
+      otherMemberPeerIds: () => [...roster],
+      sendTo: (peerId: string, message: { type: string }) => {
+        sent.push({ peerId, type: message.type })
+        events.push(`send:${peerId}:${message.type}`)
+      },
+      announceTransmissionStart: () => events.push('broadcast:start'),
+      setTransmissionPointers: () => events.push('broadcast:pointers'),
+      callPeer: (peerId: string, stream: unknown, metadata: OutgoingRecord['metadata']) => {
+        events.push(`call:${peerId}`)
+        return new FakeCall(peerId, metadata, new FakePeerConnection())
+      }
+    } as unknown as Session
+    const manager = new MediaManager(session)
+    if (transmitting) {
+      ;(manager as unknown as { local: unknown }).local = {
+        txId: 'tx9',
+        presetId: 'p720_30',
+        sourceId: 'screen:0',
+        sourceLabel: 'Tela 1',
+        sourceKind: 'screen',
+        hasAudio: false,
+        videoCodec: 'VP8',
+        pointers: false,
+        stream: new FakeOutStream(['video'])
+      }
+    }
+    return { manager, events, sent }
+  }
+
+  it('com transmissao local: exatamente 1 TX_START so para o par, antes do callPeer', () => {
+    const { manager, events, sent } = recoveringTransmitter(['dono', 'outro'], true)
+    manager.onPeerRecovered('dono')
+    expect(sent).toEqual([{ peerId: 'dono', type: 'TX_START' }])
+    expect(events).toEqual(['send:dono:TX_START', 'call:dono'])
+  })
+
+  it('sem transmissao local: 0 TX_START', () => {
+    const { manager, events } = recoveringTransmitter(['dono'], false)
+    manager.onPeerRecovered('dono')
+    expect(events).toEqual([])
+  })
+
+  it('par fora do roster: 0 TX_START e nenhuma chamada', () => {
+    const { manager, events } = recoveringTransmitter(['dono'], true)
+    manager.onPeerRecovered('outro')
+    expect(events).toEqual([])
+  })
+
+  it('onMemberJoined continua mandando o mesmo TX_START e depois chamando', () => {
+    const { manager, events } = recoveringTransmitter(['dono'], true)
+    manager.onMemberJoined('dono')
+    expect(events).toEqual(['send:dono:TX_START', 'call:dono'])
+  })
+})

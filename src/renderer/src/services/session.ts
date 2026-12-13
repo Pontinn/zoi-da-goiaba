@@ -285,6 +285,7 @@ export class Session {
       onOpen: (peerId) => {
         this.reconnection.markOpen(peerId)
         this.dispatch({ kind: 'PEER_LINK_UP', peerId, now: Date.now() })
+        this.resendOwnWatching(peerId)
         this.mediaHooks.onPeerRecovered(peerId)
       },
       onClose: (peerId) => this.reconnection.markClosed(peerId),
@@ -1024,6 +1025,21 @@ export class Session {
       this.reconnection.untrack(peerId)
       this.mesh.close(peerId)
     }
+  }
+
+  /**
+   * D20 (5.1d): no `onOpen` do mesh, manda ao par o PROPRIO WATCHING_UPDATE
+   * atual. Valor lido agora (nunca um valor guardado); idempotente no
+   * receptor. Logo apos uma entrada o valor e null e nada sai.
+   */
+  private resendOwnWatching(peerId: string): void {
+    const { phase, selfWatchingTxId, selfPeerId, members } = this.state
+    if (phase !== 'active' || selfWatchingTxId === null) return
+    if (peerId === selfPeerId || !members.some((member) => member.peerId === peerId)) return
+    this.mesh.send(peerId, {
+      type: 'WATCHING_UPDATE',
+      payload: { watchingTxId: selfWatchingTxId }
+    })
   }
 
   private handleMeshMessage(from: string, message: ProtocolMessage): void {

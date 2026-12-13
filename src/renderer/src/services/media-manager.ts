@@ -814,6 +814,13 @@ export class MediaManager implements MediaHooks {
 
   /** Membro novo com transmissao local ativa: re-`call` + TX_START direto. */
   onMemberJoined(peerId: string): void {
+    if (!this.local) return
+    this.sendTxStartTo(peerId)
+    this.callPeer(peerId)
+  }
+
+  /** TX_START da transmissao local so para `peerId` (estado ATUAL, sem broadcast). */
+  private sendTxStartTo(peerId: string): void {
     const transmission = this.local
     if (!transmission) return
     // Reenvia o TX_START pelo mesh para garantir o metadata no espectador tardio.
@@ -831,13 +838,15 @@ export class MediaManager implements MediaHooks {
         pointers: transmission.pointers
       }
     })
-    this.callPeer(peerId)
   }
 
   /** Par voltou de reconexao: refaz a chamada de midia (so membro do roster, C1b). */
   onPeerRecovered(peerId: string): void {
     if (!this.local) return
     if (!this.session.otherMemberPeerIds().includes(peerId)) return
+    // D20: cobre a perda fora da corrida (queda logica + redial, desempate
+    // divergente, `send` a par sem entrada no mesh): TX_START atual ao par.
+    this.sendTxStartTo(peerId)
     this.callPeer(peerId)
   }
 
