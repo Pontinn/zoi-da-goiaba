@@ -8,6 +8,8 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        // Plugin local precisa ser registrado ANTES do super.onCreate, que monta a ponte (D21).
+        registerPlugin(ZoiOrientationPlugin.class);
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
         // A transmissao toca com som sem exigir toque (P-S3); o botao

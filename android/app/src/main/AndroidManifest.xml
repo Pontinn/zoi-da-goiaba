@@ -10,9 +10,9 @@
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false">
 
-        <!-- Viewer em paisagem, girando com o sensor (RF-A35). -->
+        <!-- Retrato fora do player; o player pede paisagem pelo sensor em tempo de execucao (D21). -->
         <activity
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="portrait"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation|density"
             android:name=".MainActivity"
             android:label="@string/title_activity_main"
