@@ -699,6 +699,8 @@ describe('session / gancho de membro que saiu (C1)', () => {
         membersAtLeft.push(session.getState().members.length)
       },
       onPeerRecovered: () => {},
+      onWatchingChanged: () => {},
+      onSelfWatchCommitted: () => {},
       onIncomingCall: () => {},
       dropRemote: () => {},
       stopLocal: () => {},
@@ -723,6 +725,66 @@ describe('session / gancho de membro que saiu (C1)', () => {
     // Toda notificacao causada pelo dispatch ja ve o gancho executado.
     expect(notifiedWithLeft.slice(before).length).toBeGreaterThan(0)
     expect(notifiedWithLeft.slice(before).every((count) => count === 1)).toBe(true)
+  })
+})
+
+describe('session / gancho de watching (D8, Feature 8.1)', () => {
+  it('onWatchingChanged so quando o valor MUDA; onSelfWatchCommitted so no commit que muda', () => {
+    const { session } = makeSession()
+    const base = (session as unknown as { state: Record<string, unknown> }).state
+    ;(session as unknown as { state: unknown }).state = {
+      ...base,
+      phase: 'active',
+      ownerPeerId: SELF,
+      selfPeerId: SELF,
+      rosterVersion: 3,
+      members: [
+        { peerId: SELF, installId: 'i-me', nickname: 'Eu', joinedAt: 1, isOwner: true },
+        { peerId: 'cel', installId: 'i-cel', nickname: 'Cel', joinedAt: 2, isOwner: false }
+      ]
+    }
+    const changed: [string, string | null][] = []
+    const committed: [string | null, string | null][] = []
+    session.setMediaHooks({
+      onMemberJoined: () => {},
+      onMemberLeft: () => {},
+      onPeerRecovered: () => {},
+      onWatchingChanged: (peerId, txId) => changed.push([peerId, txId]),
+      onSelfWatchCommitted: (previous, next) => committed.push([previous, next]),
+      onIncomingCall: () => {},
+      dropRemote: () => {},
+      stopLocal: () => {},
+      inboundEntries: () => [],
+      outboundEntries: () => [],
+      onOutboundVideoStats: () => {},
+      teardown: () => {}
+    })
+    const watching = (txId: string | null): void =>
+      session.dispatch({
+        kind: 'MESSAGE',
+        from: 'cel',
+        message: { type: 'WATCHING_UPDATE', payload: { watchingTxId: txId } },
+        now: Date.now()
+      } as never)
+
+    watching('tx1')
+    watching('tx1')
+    watching(null)
+    expect(changed).toEqual([
+      ['cel', 'tx1'],
+      ['cel', null]
+    ])
+
+    session.watch('tx9')
+    session.watch('tx9')
+    session.watch(null)
+    expect(committed).toEqual([
+      [null, 'tx9'],
+      ['tx9', null]
+    ])
+    // O proprio WATCHING (LOCAL_WATCHING grava watching[self]) nao vira gancho de membro.
+    expect(changed).toHaveLength(2)
+    session.teardown()
   })
 })
 

@@ -36,6 +36,8 @@ import {
   isForceVp8,
   subscribeForceVp8
 } from './codec-capabilities'
+import { findMember, isMobileMember } from '../core/room-state'
+import { IS_MOBILE } from '../platform'
 import { cursorHub } from './cursor-hub'
 import { observePeerJsIce, shortPeerId } from './ice-diagnostics'
 import { session, type MediaHooks, type Session } from './session'
@@ -258,7 +260,9 @@ export class MediaManager implements MediaHooks {
     /** Injetavel nos testes: o canvas e o AudioContext so existem no renderer. */
     private readonly createPullStream: () => PullStream | null = createDummyStream,
     /** Injetavel nos testes: depende de IPC e do breakout box do Chromium. */
-    private readonly audioExclusion: AudioExclusionClient = createAudioExclusionClient()
+    private readonly audioExclusion: AudioExclusionClient = createAudioExclusionClient(),
+    /** Injetavel nos testes: esta instancia roda no celular (lado receptor de D8). */
+    private readonly isMobile: boolean = IS_MOBILE
   ) {
     // Ligar o escape durante uma transmissao rebaixa para VP8 na hora. Desligar
     // NAO promove nada: o codec so desce durante uma transmissao (regra
@@ -315,6 +319,24 @@ export class MediaManager implements MediaHooks {
   private notifyStreams(): void {
     const snapshot = this.getStreams()
     for (const listener of this.streamsListeners) listener(snapshot)
+  }
+
+  // --- assinatura por assistir (D8) ----------------------------------------
+
+  /** Membro do roster que se declarou celular. */
+  private isMobileReceiver(peerId: string): boolean {
+    return isMobileMember(findMember(this.session.getState(), peerId))
+  }
+
+  /**
+   * D8: o celular so recebe a transmissao que esta assistindo. PC recebe todas
+   * (fluxo de hoje, inalterado). Sem transmissao local nunca chama.
+   */
+  private wantsCopy(peerId: string): boolean {
+    const transmission = this.local
+    if (!transmission) return false
+    if (!this.isMobileReceiver(peerId)) return true
+    return this.session.getState().watching[peerId] === transmission.txId
   }
 
   // --- escolha de codec ----------------------------------------------------
@@ -585,7 +607,7 @@ export class MediaManager implements MediaHooks {
     })
 
     for (const peerId of this.session.otherMemberPeerIds()) {
-      this.callPeer(peerId)
+      if (this.wantsCopy(peerId)) this.callPeer(peerId)
     }
 
     // O `await` e obrigatorio: quem chama le `transmission.pointers` DEPOIS do
@@ -816,7 +838,7 @@ export class MediaManager implements MediaHooks {
   onMemberJoined(peerId: string): void {
     if (!this.local) return
     this.sendTxStartTo(peerId)
-    this.callPeer(peerId)
+    if (this.wantsCopy(peerId)) this.callPeer(peerId)
   }
 
   /** TX_START da transmissao local so para `peerId` (estado ATUAL, sem broadcast). */
@@ -847,7 +869,32 @@ export class MediaManager implements MediaHooks {
     // D20: cobre a perda fora da corrida (queda logica + redial, desempate
     // divergente, `send` a par sem entrada no mesh): TX_START atual ao par.
     this.sendTxStartTo(peerId)
-    this.callPeer(peerId)
+    if (this.wantsCopy(peerId)) this.callPeer(peerId)
+  }
+
+  /**
+   * D8: um celular passou a assistir outra coisa. Assistindo a local e sem
+   * copia -> chama; deixou de assistir a local e com copia -> fecha a copia
+   * (re-assinatura nunca deixa a chamada antiga pendurada).
+   */
+  onWatchingChanged(peerId: string, txId: string | null): void {
+    const transmission = this.local
+    if (!transmission || !this.isMobileReceiver(peerId)) return
+    const hasCall = this.outgoingCalls.has(peerId)
+    if (txId === transmission.txId) {
+      if (!hasCall) this.callPeer(peerId)
+      return
+    }
+    if (hasCall) this.closeOutgoing(peerId)
+  }
+
+  /**
+   * D8 lado celular: o commit do `watch` (fora do debounce de 300 ms) solta a
+   * entrada da transmissao que deixou de ser assistida.
+   */
+  onSelfWatchCommitted(previous: string | null, next: string | null): void {
+    if (!this.isMobile || previous === next) return
+    if (previous !== null) this.releaseRemote(previous)
   }
 
   /**
@@ -890,6 +937,18 @@ export class MediaManager implements MediaHooks {
     // saiu daqui nunca chegou nele.
     if (metadata?.pull === true) {
       this.answerPull(call, txId)
+      return
+    }
+
+    // D8: celular nunca transmite; chamada de midia (nao pull) vinda dele e
+    // recusada em qualquer plataforma.
+    if (isMobileMember(findMember(state, call.peer))) {
+      call.close()
+      return
+    }
+    // D8 lado celular: so atende a transmissao que esta assistindo.
+    if (this.isMobile && txId !== state.selfWatchingTxId) {
+      call.close()
       return
     }
 
@@ -1295,6 +1354,14 @@ export class MediaManager implements MediaHooks {
 
   /** Remove uma transmissao remota que saiu do roster/parou. */
   dropRemote(txId: string): void {
+    this.releaseRemote(txId)
+  }
+
+  /**
+   * Solta a entrada de um txId (chamada, vigia, reversa e stream) SEM mexer na
+   * transmissao do estado. NUNCA chamado pela UI (D8: so pelo commit do watch).
+   */
+  releaseRemote(txId: string): void {
     this.stopIncomingWatch(txId)
     this.clearMediaFailure(txId)
     this.closePull(txId)

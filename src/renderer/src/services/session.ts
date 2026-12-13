@@ -170,6 +170,13 @@ export interface MediaHooks {
   onMemberLeft(peerId: string): void
   /** Um par voltou de reconexao: re-`call` se houver transmissao local ativa. */
   onPeerRecovered(peerId: string): void
+  /**
+   * D8: o `watching` de um OUTRO membro mudou de valor (WATCHING_UPDATE). So
+   * dispara quando o valor MUDA; reenvio com o mesmo valor nao rechama nada.
+   */
+  onWatchingChanged(peerId: string, txId: string | null): void
+  /** D8: o PROPRIO `selfWatchingTxId` mudou por um commit de `watch`. */
+  onSelfWatchCommitted(previous: string | null, next: string | null): void
   /** Chamada de midia recebida no member peer. */
   onIncomingCall(call: MediaConnection): void
   /** A transmissao saiu do estado (TX_STOP ou remocao do transmissor). */
@@ -245,6 +252,8 @@ const noopMediaHooks: MediaHooks = {
   onMemberJoined: () => {},
   onMemberLeft: () => {},
   onPeerRecovered: () => {},
+  onWatchingChanged: () => {},
+  onSelfWatchCommitted: () => {},
   onIncomingCall: (call) => call.close(),
   dropRemote: () => {},
   stopLocal: () => {},
@@ -722,7 +731,10 @@ export class Session {
   }
 
   watch(txId: string | null): void {
+    const previous = this.state.selfWatchingTxId
     this.dispatch({ kind: 'LOCAL_WATCHING', txId, now: Date.now() })
+    const next = this.state.selfWatchingTxId
+    if (previous !== next) this.mediaHooks.onSelfWatchCommitted(previous, next)
   }
 
   /** Liga ou desliga os ponteiros dos espectadores na transmissao local (RF-02). */
@@ -1259,6 +1271,7 @@ export class Session {
   dispatch(event: RoomEvent): void {
     const previousMembers = this.state.members.map((member) => member.peerId)
     const previousTxIds = Object.keys(this.state.transmissions)
+    const previousWatching = this.state.watching
     const result = reduce(this.state, event)
     this.state = result.state
     this.runEffects(result.effects)
@@ -1285,6 +1298,18 @@ export class Session {
     for (const peerId of previousMembers) {
       if (peerId === this.state.selfPeerId || current.includes(peerId)) continue
       this.mediaHooks.onMemberLeft(peerId)
+    }
+
+    // D8: assinatura por assistir. So quando o valor MUDA (reenvio igual do
+    // `resendOwnWatching` nao rechama ninguem).
+    if (previousWatching !== this.state.watching) {
+      for (const member of this.state.members) {
+        const peerId = member.peerId
+        if (peerId === this.state.selfPeerId) continue
+        const next = this.state.watching[peerId] ?? null
+        if ((previousWatching[peerId] ?? null) === next) continue
+        this.mediaHooks.onWatchingChanged(peerId, next)
+      }
     }
 
     this.notify()

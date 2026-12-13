@@ -2271,3 +2271,188 @@ describe('media-manager / TX_START atual ao par cujo link do mesh abriu (D20, 5.
     expect(events).toEqual(['send:dono:TX_START', 'call:dono'])
   })
 })
+
+// --- D8: assinatura por assistir (Feature 8.1) ------------------------------
+
+/** Marca membros como celular (clientKind 'mobile') num estado de codec. */
+function withMobiles(state: RoomState, mobiles: string[]): RoomState {
+  return {
+    ...state,
+    members: state.members.map((member) =>
+      mobiles.includes(member.peerId) ? { ...member, clientKind: 'mobile' } : member
+    )
+  }
+}
+
+function dialsTo(harness: CodecHarness, peerId: string): CodecDial[] {
+  return harness.dials.filter((dial) => dial.peerId === peerId && dial.metadata.pull !== true)
+}
+
+function liveCallsOf(harness: CodecHarness): string[] {
+  const latest = new Map<string, CodecDial>()
+  for (const dial of harness.dials) latest.set(dial.peerId, dial)
+  return [...latest.values()].filter((dial) => !dial.call.closed).map((dial) => dial.peerId)
+}
+
+describe('media-manager / D8 assinatura por assistir (transmissor)', () => {
+  beforeEach(() => {
+    codecStub.encodeCandidates = ['VP8']
+    codecStub.forceVp8 = false
+    codecStub.listeners.clear()
+    vi.useFakeTimers()
+    vi.setSystemTime(1_000_000)
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('2 PCs + 1 celular nao assistindo -> 2 chamadas; assiste -> 3; troca -> 2', async () => {
+    stubCapture()
+    const harness = codecHarness(
+      withMobiles(codecState({ members: ['pc1', 'pc2', 'cel'] }), ['cel'])
+    )
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+
+    expect(liveCallsOf(harness).sort()).toEqual(['pc1', 'pc2'])
+    // TX_START por destinatario sai SEMPRE, inclusive para o celular.
+    harness.manager.onMemberJoined('cel')
+    expect(harness.sent.some((sent) => sent.peerId === 'cel')).toBe(true)
+    expect(dialsTo(harness, 'cel')).toHaveLength(0)
+
+    harness.setState({ ...harness.state(), watching: { cel: local.txId } })
+    harness.manager.onWatchingChanged('cel', local.txId)
+    expect(liveCallsOf(harness).sort()).toEqual(['cel', 'pc1', 'pc2'])
+
+    harness.setState({ ...harness.state(), watching: { cel: 'tx-outra' } })
+    harness.manager.onWatchingChanged('cel', 'tx-outra')
+    expect(liveCallsOf(harness).sort()).toEqual(['pc1', 'pc2'])
+    expect(dialsTo(harness, 'cel')[0]?.call.closed).toBe(true)
+    harness.manager.teardown()
+  })
+
+  it('PC muda de watching: nada acontece (PC recebe todas, fluxo de hoje)', async () => {
+    stubCapture()
+    const harness = codecHarness(codecState({ members: ['pc1', 'pc2'] }))
+    await harness.manager.startTransmission(CODEC_START_OPTIONS)
+    const before = harness.dials.length
+
+    harness.manager.onWatchingChanged('pc1', 'tx-outra')
+    harness.manager.onWatchingChanged('pc1', null)
+
+    expect(harness.dials).toHaveLength(before)
+    expect(liveCallsOf(harness).sort()).toEqual(['pc1', 'pc2'])
+    harness.manager.teardown()
+  })
+
+  it('celular ja assistindo quando o par volta de reconexao: rechama; sem assistir: nao', async () => {
+    stubCapture()
+    const harness = codecHarness(withMobiles(codecState({ members: ['pc1', 'cel'] }), ['cel']))
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+
+    harness.manager.onPeerRecovered('cel')
+    expect(dialsTo(harness, 'cel')).toHaveLength(0)
+
+    harness.setState({ ...harness.state(), watching: { cel: local.txId } })
+    harness.manager.onPeerRecovered('cel')
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+    harness.manager.teardown()
+  })
+
+  it('retryWatch no transmissor: null fecha a copia e txId faz 1 callPeer novo', async () => {
+    stubCapture()
+    const harness = codecHarness(withMobiles(codecState({ members: ['cel'] }), ['cel']))
+    const local = await harness.manager.startTransmission(CODEC_START_OPTIONS)
+    harness.setState({ ...harness.state(), watching: { cel: local.txId } })
+    harness.manager.onWatchingChanged('cel', local.txId)
+    expect(dialsTo(harness, 'cel')).toHaveLength(1)
+
+    harness.manager.onWatchingChanged('cel', null)
+    harness.manager.onWatchingChanged('cel', local.txId)
+
+    expect(dialsTo(harness, 'cel')).toHaveLength(2)
+    expect(dialsTo(harness, 'cel')[0]?.call.closed).toBe(true)
+    expect(dialsTo(harness, 'cel')[1]?.call.closed).toBe(false)
+    harness.manager.teardown()
+  })
+})
+
+describe('media-manager / D8 lado celular', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  function phoneState(watching: string | null): RoomState {
+    const base = stateWithTransmission()
+    return {
+      ...base,
+      selfWatchingTxId: watching,
+      members: base.members.map((member) =>
+        member.peerId === 'me' ? { ...member, clientKind: 'mobile' } : member
+      ),
+      transmissions: {
+        ...base.transmissions,
+        tx2: { ...(base.transmissions['tx1'] as RoomState['transmissions'][string]), txId: 'tx2' }
+      }
+    }
+  }
+
+  function phoneManager(state: () => RoomState): MediaManager {
+    return new MediaManager(fakeSession(state), () => null, undefined, true)
+  }
+
+  it('recusa chamada (nao pull) de transmissao que nao esta assistindo', () => {
+    const manager = phoneManager(() => phoneState('tx1'))
+    const other = new FakeCall('dono', { txId: 'tx2' }, new FakePeerConnection())
+    call(manager, other)
+    expect(other.answered).toBe(false)
+    expect(other.closed).toBe(true)
+
+    const watched = new FakeCall('dono', { txId: 'tx1' }, new FakePeerConnection())
+    call(manager, watched)
+    expect(watched.answered).toBe(true)
+    manager.teardown()
+  })
+
+  it('chamada de midia (nao pull) vinda de membro celular e recusada no PC tambem', () => {
+    const state = stateWithTransmission()
+    const withPhoneOwner: RoomState = {
+      ...state,
+      members: state.members.map((member) =>
+        member.peerId === 'dono' ? { ...member, clientKind: 'mobile' } : member
+      )
+    }
+    const manager = managerFor(withPhoneOwner)
+    const incoming = new FakeCall('dono', { txId: 'tx1' }, new FakePeerConnection())
+    call(manager, incoming)
+    expect(incoming.answered).toBe(false)
+    expect(incoming.closed).toBe(true)
+    manager.teardown()
+  })
+
+  it('commit do watch solta a entrada anterior; no PC nao solta nada', () => {
+    const phone = phoneManager(() => phoneState('tx1'))
+    const released = vi.spyOn(phone, 'releaseRemote')
+    phone.onSelfWatchCommitted('tx1', 'tx2')
+    phone.onSelfWatchCommitted(null, 'tx1')
+    expect(released).toHaveBeenCalledTimes(1)
+    expect(released).toHaveBeenCalledWith('tx1')
+
+    const pc = managerFor(stateWithTransmission())
+    const pcReleased = vi.spyOn(pc, 'releaseRemote')
+    pc.onSelfWatchCommitted('tx1', 'tx2')
+    expect(pcReleased).not.toHaveBeenCalled()
+    phone.teardown()
+    pc.teardown()
+  })
+})
