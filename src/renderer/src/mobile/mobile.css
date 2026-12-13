@@ -1,0 +1,133 @@
+/*
+ * Ajustes do celular (SPEC Sprints 10 e 11). Importado DEPOIS das folhas do
+ * tema: so mexe em tamanho, espacamento e layout. Nenhuma cor ou fonte nova.
+ */
+
+/*
+ * Area segura nos QUATRO lados (targetSdk 37 forca edge-to-edge). O
+ * `--zoi-test-inset-<lado>` so existe para o harness simular recortes.
+ */
+.z-app {
+  box-sizing: border-box;
+  height: 100%;
+  overflow: hidden;
+  padding: max(env(safe-area-inset-top), var(--zoi-test-inset-top, 0px))
+    max(env(safe-area-inset-right), var(--zoi-test-inset-right, 0px))
+    max(env(safe-area-inset-bottom), var(--zoi-test-inset-bottom, 0px))
+    max(env(safe-area-inset-left), var(--zoi-test-inset-left, 0px));
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Alvos de toque de 44 px (UISPEC 5, lista fechada). */
+.z-app .z-icon-btn {
+  width: 44px;
+  height: 44px;
+}
+
+.z-app .z-btn,
+.z-app .z-btn--sm {
+  min-height: 44px;
+}
+
+/* --- Telas pre-sala em coluna unica ------------------------------------- */
+
+.z-app .z-shell__topbar {
+  padding: var(--space-3) var(--space-4);
+}
+
+.z-app .z-shell__center {
+  padding: var(--space-4) var(--space-4) var(--space-6);
+}
+
+/* Teclado virtual aberto: o centro nao empurra o campo para fora. */
+@media (max-height: 520px) and (orientation: portrait) {
+  .z-app .z-shell__center {
+    justify-content: flex-start;
+  }
+}
+
+/* --- Home do celular ----------------------------------------------------- */
+
+.z-mhome__body {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding: var(--space-2) var(--space-4) var(--space-6);
+  min-height: 0;
+}
+
+.z-mhome__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-4);
+  text-align: center;
+  margin: auto 0;
+}
+
+.z-mhome .z-hero__art {
+  width: min(60vw, 32vh);
+  height: min(60vw, 32vh);
+}
+
+.z-mhome .z-hero__goiaba {
+  will-change: auto;
+}
+
+.z-mhome__bottom {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.z-mhome .z-action {
+  min-height: 112px;
+  width: 100%;
+}
+
+.z-mhome__version {
+  align-self: center;
+  padding: var(--space-2) var(--space-4);
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Paisagem fora do player (lock ignorado pelo aparelho): continua operavel. */
+@media (orientation: landscape) {
+  .z-mhome__body {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .z-mhome .z-hero__art {
+    width: 28vh;
+    height: 28vh;
+  }
+
+  .z-mhome__bottom {
+    max-width: 360px;
+  }
+}
+
+/* --- Entrar por codigo --------------------------------------------------- */
+
+.z-app .z-code-row .z-icon-btn {
+  width: 46px;
+  height: 46px;
+}
+
+/* --- Modal no celular ---------------------------------------------------- */
+
+.z-app .z-modal {
+  max-height: calc(100% - var(--space-8));
+  overflow-y: auto;
+}

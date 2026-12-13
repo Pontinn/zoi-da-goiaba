@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import '../ui/theme.css'
 import { APP_VERSION } from '../platform'
 import { installMobileBridge } from './mobile-bridge'
-import { MobileShell } from './MobileShell'
+import { AppMobile } from './AppMobile'
 
 // Erro no boot vira mensagem na tela, nunca tela branca.
 function showBootError(error: unknown): void {
@@ -63,7 +63,7 @@ function boot(): void {
   }
   createRoot(container).render(
     <React.StrictMode>
-      <MobileShell />
+      <AppMobile />
     </React.StrictMode>
   )
 }
