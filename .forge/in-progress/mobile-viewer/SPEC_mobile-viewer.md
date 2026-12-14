@@ -4,7 +4,7 @@ language: pt-BR
 generated: 2026-12-13
 stack: Electron 43 + electron-vite 5 + React 18 + zustand 5 + PeerJS 1.5.5 (WebRTC P2P) + TypeScript 5.9 strict + vitest 4 (node) + Playwright 1.62 (Electron e2e); NOVO: Vite 7 segundo alvo (mobile) + Capacitor 9 (Android)
 status: spec
-prd_source: PRD_mobile-viewer.md @ 7cbbf7e0859868935973c11ce729dd698ebb866e
+prd_source: PRD_mobile-viewer.md @ d081dfd05d3c95f9367c97516784614b4bc3dbca
 ---
 
 # SPEC - mobile-viewer
@@ -14,7 +14,7 @@ Duas partes no mesmo SPEC, fatiadas em sprints separadas. Ordem: PARTE B primeir
 ## 1. Baseline (drift anchor)
 
 - `HEAD`: `0f02cb99a63d5bf08ddba022e1bb7e66438b5ef3` (branch `feature/mobile-viewer`; codigo identico a `main` `e0653a5`).
-- Revisao 6 da SPEC (2026-12-13, EMENDA D21 + D22; Sprints 1-7 implementadas, 8-13 nao comecadas; o portao D19 da 5.1 roda em paralelo e a Sprint 5 NAO foi tocada): `HEAD` `4210844217993825f94b740813c673b0ca5e56ba`; PRD rev 6 (RF-A35 e AC-A16 reescritos, RF-A53 e AC-A29 novos) `7cbbf7e0859868935973c11ce729dd698ebb866e`; IDEA com D21/D22 `90a0fdc80ba854b103dbca328ee5b3bbd88daade`; CONTEXT `63efcc81a1ef47bd4844eef403e27300599d569a`; UISPEC inalterado `989aadd12c01f380e8a0c9167d1eca0eb6023a3b`; resultado bruto da sonda `DEVICE-PROBE-RESULT_mobile-viewer.json` (nao versionado ainda; vai para o SPIKE-RESULTS no commit de docs da 6.5). Tocados: 2.2 (harness), 3, 4, 5b, 6.4 (nota), 6.5 (resultado), 8.2, 9.1, 9.2, Feature NOVA 9.3, Sprints 10 e 11, 13.4, 13.5, 8 e 9. Arquivos de codigo citados pela emenda (`git hash-object` no HEAD acima):
+- Revisao 6 da SPEC (2026-12-13, EMENDA D21 + D22; Sprints 1-7 implementadas, 8-13 nao comecadas; o portao D19 da 5.1 roda em paralelo e a Sprint 5 NAO foi tocada): `HEAD` `4210844217993825f94b740813c673b0ca5e56ba`; PRD rev 6 (RF-A35 e AC-A16 reescritos, RF-A53 e AC-A29 novos) `d081dfd05d3c95f9367c97516784614b4bc3dbca`; IDEA com D21/D22 `ffcd62b9f6ef2edbd6a8d8f4242efa6283ab51d8`; CONTEXT `3db41e5c61e26ad1192d6e2c0ff168bc3247396e`; UISPEC inalterado `989aadd12c01f380e8a0c9167d1eca0eb6023a3b`; resultado bruto da sonda `DEVICE-PROBE-RESULT_mobile-viewer.json` (nao versionado ainda; vai para o SPIKE-RESULTS no commit de docs da 6.5). Tocados: 2.2 (harness), 3, 4, 5b, 6.4 (nota), 6.5 (resultado), 8.2, 9.1, 9.2, Feature NOVA 9.3, Sprints 10 e 11, 13.4, 13.5, 8 e 9. Arquivos de codigo citados pela emenda (`git hash-object` no HEAD acima):
   - `android/app/src/main/AndroidManifest.xml` - d8a05eb842ba64c79e8337112d7fc035f11f6724
   - `android/app/src/main/java/com/pontin/zoidagoiaba/MainActivity.java` - 4445942f3f9b5d4d16c9f4e3d0f6040e4e9ccea9
   - `android/variables.gradle` - d76f1b27d0052e5a9cdfba0a414ceb48acbbea76
