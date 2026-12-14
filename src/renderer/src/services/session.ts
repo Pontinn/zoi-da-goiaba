@@ -5,6 +5,12 @@ import type { DataConnection, MediaConnection } from 'peerjs'
 import type { VideoCodecId } from '@shared/codecs'
 import {
   ADMISSION_IDLE_TIMEOUT_MS,
+  CLIENT_KIND_DESKTOP,
+  LEAVE_DRAIN_SLACK_MS,
+  MESH_DRAIN_POLL_MS,
+  OUTDATED_LEAVE_DRAIN_MAX_MS,
+  OUTDATED_LEAVE_LINK_DEADLINE_MS,
+  CLIENT_KIND_MOBILE,
   CODEC_LOG_EVERY_N_SAMPLES,
   DOOR_DIALBACK_AFTER_MS,
   JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS,
@@ -19,10 +25,13 @@ import {
 } from '@shared/config'
 import {
   createEnvelope,
+  isJoinRequestPayload,
   validateEnvelope,
   type JoinAcceptPayload,
   type JoinRejectReason,
+  type JoinRequestPayload,
   type PresetId,
+  type RejoinProof,
   type ProtocolMessage,
   type RoomMeta,
   type SourceKind,
@@ -43,15 +52,18 @@ import {
 } from '../core/room-state'
 import { describeCodecProbe, getLocalDecodeCodecs } from './codec-capabilities'
 import { describeConnectionState, observePeerJsIce, shortPeerId } from './ice-diagnostics'
-import { Mesh } from './mesh'
+import { Mesh, type MeshRaceEvent, type MeshStats } from './mesh'
 import {
   PeerManager,
+  DoorRegistrationCancelledError,
   RoomCodeUnavailableError,
   SignalingError,
   type CallMetadata,
   type DoorHealth
 } from './peer-manager'
+import { IS_MOBILE } from '../platform'
 import { ReconnectionManager } from './reconnection'
+import { createRejoinKey, hashRejoinKey } from './rejoin-key'
 import {
   StatsMonitor,
   type InboundEntry,
@@ -63,12 +75,34 @@ import { playSound } from './sound-player'
 
 export class JoinRejectedError extends Error {
   readonly reason: JoinRejectReason
+  /** So com `outdated_member`: apelidos dos PCs desatualizados. */
+  readonly nicknames: readonly string[]
 
-  constructor(reason: JoinRejectReason) {
-    super(JOIN_REJECT_MESSAGES[reason])
+  constructor(reason: JoinRejectReason, nicknames: readonly string[] = []) {
+    super(joinRejectMessage(reason, nicknames))
     this.name = 'JoinRejectedError'
     this.reason = reason
+    this.nicknames = nicknames
   }
+}
+
+/**
+ * Feature 7.4 caso 2: o celular foi admitido por um DONO de versao antiga e ja
+ * saiu da sala (LEAVE entregue). Nao derruba a sessao no catch do `joinRoom`:
+ * a saida ja passou pelo caminho voluntario com espera.
+ */
+export class OutdatedRoomError extends Error {
+  constructor() {
+    super('O dono da sala esta com o Zoi antigo no PC. Peca para atualizar o app do PC.')
+    this.name = 'OutdatedRoomError'
+  }
+}
+
+function joinRejectMessage(reason: JoinRejectReason, nicknames: readonly string[]): string {
+  if (reason === 'outdated_member' && nicknames.length > 0) {
+    return `Alguem nesta sala esta com o Zoi antigo no PC (${nicknames.join(', ')}). Peca para atualizar o app do PC.`
+  }
+  return JOIN_REJECT_MESSAGES[reason]
 }
 
 export class RoomNotFoundError extends Error {
@@ -104,7 +138,33 @@ export const JOIN_REJECT_MESSAGES: Record<JoinRejectReason, string> = {
   room_full: 'Sala cheia.',
   banned: 'Voce esta banido desta sala.',
   version_mismatch: 'Atualize o app para entrar nesta sala.',
-  invalid_payload: 'Nao foi possivel entrar na sala.'
+  invalid_payload: 'Nao foi possivel entrar na sala.',
+  outdated_member: 'Alguem nesta sala esta com o Zoi antigo no PC. Peca para atualizar o app do PC.'
+}
+
+/**
+ * Feature 9.1: contexto da ultima entrada ACEITA do celular. O controlador de
+ * ciclo de vida so escuta e grava em `zoi:rejoin`; quem gera e a `Session`.
+ */
+export interface JoinContext {
+  code: string
+  previousPeerId: string
+  key: string
+}
+
+/** Feature 9.1: estado de reentrada POR SALA (sobrevive ao `teardown`). */
+interface RejoinState {
+  /** Provas a mandar no proximo JOIN_REQUEST (mais recente primeiro, ate 2). */
+  candidates: RejoinProof[]
+  /** Ultimo par (memberPeerId, chave) ENVIADO num JOIN_REQUEST desta sala. */
+  pendingSentKey: RejoinProof | null
+}
+
+/** Feature 9.1: retrato do celular no `pause`, para julgar a saude no `resume`. */
+export interface PauseSnapshot {
+  selfIsOwner: boolean
+  /** Outros membros do roster no `pause`. */
+  roster: string[]
 }
 
 export interface Toast {
@@ -131,8 +191,17 @@ type HealthListener = (health: SessionHealth) => void
 export interface MediaHooks {
   /** Um membro novo entrou: re-`call` se houver transmissao local ativa. */
   onMemberJoined(peerId: string): void
+  /** Um membro saiu do roster: soltar chamadas e estado por par (C1). */
+  onMemberLeft(peerId: string): void
   /** Um par voltou de reconexao: re-`call` se houver transmissao local ativa. */
   onPeerRecovered(peerId: string): void
+  /**
+   * D8: o `watching` de um OUTRO membro mudou de valor (WATCHING_UPDATE). So
+   * dispara quando o valor MUDA; reenvio com o mesmo valor nao rechama nada.
+   */
+  onWatchingChanged(peerId: string, txId: string | null): void
+  /** D8: o PROPRIO `selfWatchingTxId` mudou por um commit de `watch`. */
+  onSelfWatchCommitted(previous: string | null, next: string | null): void
   /** Chamada de midia recebida no member peer. */
   onIncomingCall(call: MediaConnection): void
   /** A transmissao saiu do estado (TX_STOP ou remocao do transmissor). */
@@ -196,6 +265,9 @@ function onSystemResume(listener: () => void): (() => void) | null {
   return api?.system?.onResume?.(listener) ?? null
 }
 
+/** Teto de chaves do contador de efeitos de diagnostico (D20). */
+const EFFECT_COUNT_KEYS_MAX = 200
+
 const noopCursorHooks: CursorHooks = {
   onCursorMessage: () => {},
   reset: () => {}
@@ -203,7 +275,10 @@ const noopCursorHooks: CursorHooks = {
 
 const noopMediaHooks: MediaHooks = {
   onMemberJoined: () => {},
+  onMemberLeft: () => {},
   onPeerRecovered: () => {},
+  onWatchingChanged: () => {},
+  onSelfWatchCommitted: () => {},
   onIncomingCall: (call) => call.close(),
   dropRemote: () => {},
   stopLocal: () => {},
@@ -213,10 +288,63 @@ const noopMediaHooks: MediaHooks = {
   teardown: () => {}
 }
 
+/** Provas de reentrada de um JOIN_REQUEST bruto (ate 2); invalido -> []. */
+function rejoinProofsOf(raw: unknown): RejoinProof[] {
+  if (typeof raw !== 'object' || raw === null) return []
+  const payload = (raw as { payload?: unknown }).payload
+  if (!isJoinRequestPayload(payload) || !payload.rejoin) return []
+  return payload.rejoin.slice(0, 2)
+}
+
+/** sha256 de cada prova, na ordem; falha no hash -> `hash: null`. */
+async function hashRejoinProofs(
+  proofs: readonly RejoinProof[]
+): Promise<Array<{ previousPeerId: string; hash: string | null }>> {
+  return Promise.all(
+    proofs.map(async ({ previousPeerId, key }) => {
+      try {
+        return { previousPeerId, hash: await hashRejoinKey(key) }
+      } catch {
+        return { previousPeerId, hash: null }
+      }
+    })
+  )
+}
+
+/**
+ * Feature 7.4 caso 1: membros que o DONO sabe, por evidencia POSITIVA, estarem
+ * com versao antiga: nao e o proprio dono, sem `clientKind` no roster E com
+ * QUALITY_UPDATE recebido sem o campo. Sem QUALITY_UPDATE = desconhecido.
+ */
+export function outdatedMemberNicknames(state: RoomState): string[] {
+  return state.members
+    .filter(
+      (member) =>
+        member.peerId !== state.selfPeerId &&
+        member.clientKind === undefined &&
+        state.clientKinds[member.peerId] === null
+    )
+    .map((member) => member.nickname)
+}
+
 export class Session {
   private state: RoomState = createInitialState()
   private nickname = ''
   private installId = ''
+  /** 'desktop' | 'mobile' anunciado no JOIN_REQUEST e no proprio roster. */
+  private clientKind: string = CLIENT_KIND_DESKTOP
+  /**
+   * Celular: hash da chave de reentrada DESTA sessao e provas das sessoes
+   * anteriores (mais recente primeiro). Preenchidos pela reentrada (Feature
+   * 9.1); vazios no PC.
+   */
+  private rejoinKeyHash: string | null = null
+  private rejoinCandidates: RejoinProof[] = []
+  /** Feature 9.1: chave da tentativa de entrada em curso (so celular). */
+  private attemptKey: { code: string; key: string } | null = null
+  private readonly rejoinStates = new Map<string, RejoinState>()
+  private lastJoinContext: JoinContext | null = null
+  private readonly joinContextListeners = new Set<(context: JoinContext) => void>()
   private mediaHooks: MediaHooks = noopMediaHooks
   private cursorHooks: CursorHooks = noopCursorHooks
 
@@ -228,6 +356,10 @@ export class Session {
     (stats: ReadonlyMap<string, InboundVideoStats>) => void
   >()
   private readonly rttByPeer = new Map<string, number>()
+  /** Diagnostico (`__zoiDebug.messageCount`): mensagens recebidas por tipo. */
+  private readonly receivedByType = new Map<string, number>()
+  /** Diagnostico: mensagens recebidas por `tipo|remetente`. */
+  private readonly receivedByTypeAndPeer = new Map<string, number>()
   /** txId -> cadencia do log de codec RECEBIDO (RF-11/RF-21). */
   private readonly inboundCodecLog = new Map<string, { samples: number; signature: string }>()
 
@@ -240,6 +372,13 @@ export class Session {
   private toastSeq = 0
   /** Ingresso em andamento (rota o dial-back do dono para a admissao). */
   private pendingJoin: PendingJoin | null = null
+  /**
+   * Feature 7.4 caso 2: saida da sala de dono antigo em curso. Suprime sons e
+   * toasts do proprio celular ate o teardown.
+   */
+  private outdatedExit = false
+  /** Espera do LEAVE sair pelo link aberto antes do teardown (7.4 caso 2). */
+  private leaveDrain: Promise<void> | null = null
   /** Prazos de dial-back armados, um por canal de admissao recebido. */
   private readonly doorDialbackTimers = new Set<ReturnType<typeof setTimeout>>()
   /** Candidatos com dial-back em curso: no maximo um por vez para cada um. */
@@ -251,6 +390,8 @@ export class Session {
 
   private readonly peerManager: PeerManager
   private readonly mesh: Mesh
+  /** Diagnostico (D20): contagem de efeitos de som/toast por chave. */
+  private readonly effectCounts = new Map<string, number>()
   private readonly reconnection: ReconnectionManager
   private readonly statsMonitor: StatsMonitor
 
@@ -276,6 +417,7 @@ export class Session {
       onOpen: (peerId) => {
         this.reconnection.markOpen(peerId)
         this.dispatch({ kind: 'PEER_LINK_UP', peerId, now: Date.now() })
+        this.resendOwnWatching(peerId)
         this.mediaHooks.onPeerRecovered(peerId)
       },
       onClose: (peerId) => this.reconnection.markClosed(peerId),
@@ -312,6 +454,8 @@ export class Session {
           // Carona do anuncio de codec (RF-05): TODO membro ja manda este
           // broadcast a cada 3s, inclusive quem nunca transmite.
           decodes: getLocalDecodeCodecs(),
+          // Feature 7.4: sinal de versao por membro, no mesmo tick.
+          clientKind: this.clientKind,
           now: Date.now()
         })
       }
@@ -375,6 +519,66 @@ export class Session {
     this.peerManager.debugDropSignaling(target)
   }
 
+  /**
+   * Diagnostico (E2E 13.4, AC-A07): mensagens do mesh recebidas por tipo,
+   * opcionalmente so as de `from`. Leitura pura.
+   */
+  debugMessageCount(type: string, from?: string): number {
+    if (from !== undefined) return this.receivedByTypeAndPeer.get(`${type}|${from}`) ?? 0
+    return this.receivedByType.get(type) ?? 0
+  }
+
+  /** Diagnostico: disca pelo caminho do mesh para `peerId` (ver `__zoiDebug`). */
+  debugDial(peerId: string): boolean {
+    if (this.state.phase !== 'active') return false
+    this.dial(peerId)
+    return true
+  }
+
+  /** Diagnostico: roster, transmissoes e links do mesh (ver `__zoiDebug`). */
+  debugRoomSummary(): {
+    phase: string
+    selfPeerId: string
+    members: { peerId: string; nickname: string; meshOpen: boolean }[]
+    transmissions: { txId: string; peerId: string; status: string }[]
+  } {
+    return {
+      phase: this.state.phase,
+      selfPeerId: this.state.selfPeerId,
+      members: this.state.members.map((member) => ({
+        peerId: member.peerId,
+        nickname: member.nickname,
+        meshOpen: this.mesh.isOpen(member.peerId)
+      })),
+      transmissions: Object.values(this.state.transmissions).map((transmission) => ({
+        txId: transmission.txId,
+        peerId: transmission.peerId,
+        status: transmission.status
+      }))
+    }
+  }
+
+  /** Diagnostico: contadores da corrida de direcao do mesh (D20). */
+  debugMeshStats(): MeshStats {
+    return this.mesh.stats()
+  }
+
+  /** Diagnostico: trilha curta da corrida de direcao do mesh (D20). */
+  debugMeshTrace(): MeshRaceEvent[] {
+    return this.mesh.raceTrace()
+  }
+
+  /** Diagnostico: quantas vezes cada som/toast foi disparado (D20, RF-B22). */
+  debugEffectCounts(): Record<string, number> {
+    return Object.fromEntries(this.effectCounts)
+  }
+
+  private countEffect(key: string): void {
+    const current = this.effectCounts.get(key)
+    if (current !== undefined) this.effectCounts.set(key, current + 1)
+    else if (this.effectCounts.size < EFFECT_COUNT_KEYS_MAX) this.effectCounts.set(key, 1)
+  }
+
   setMediaHooks(hooks: MediaHooks): void {
     this.mediaHooks = hooks
   }
@@ -383,9 +587,14 @@ export class Session {
     this.cursorHooks = hooks
   }
 
-  setIdentity(nickname: string, installId: string): void {
+  setIdentity(
+    nickname: string,
+    installId: string,
+    clientKind: string = IS_MOBILE ? CLIENT_KIND_MOBILE : CLIENT_KIND_DESKTOP
+  ): void {
     this.nickname = nickname
     this.installId = installId
+    this.clientKind = clientKind
   }
 
   /** Sobe o member peer (id aleatorio) e devolve o peerId aberto. */
@@ -401,24 +610,32 @@ export class Session {
     if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
     const limit = Math.min(ROOM_MAX_LIMIT, Math.max(ROOM_MIN_LIMIT, Math.round(options.limit)))
 
-    const selfPeerId = await this.start()
-    // Falha aqui com unavailable-id significa "codigo ja em uso" (RF-04).
-    await this.peerManager.openDoor(validation.code, 'create')
+    // C4: entrar/criar que falha nao deixa member peer (WebSocket) nem porta
+    // ociosos na Home; cada nova tentativa sobe um peer novo.
+    try {
+      const selfPeerId = await this.start()
+      // Falha aqui com unavailable-id significa "codigo ja em uso" (RF-04).
+      await this.peerManager.openDoor(validation.code, 'create')
 
-    const roomMeta: RoomMeta = {
-      code: validation.code,
-      limit: Number.isFinite(limit) ? limit : ROOM_DEFAULT_LIMIT,
-      createdAt: Date.now()
+      const roomMeta: RoomMeta = {
+        code: validation.code,
+        limit: Number.isFinite(limit) ? limit : ROOM_DEFAULT_LIMIT,
+        createdAt: Date.now()
+      }
+      this.dispatch({
+        kind: 'ROOM_CREATED',
+        roomMeta,
+        selfPeerId,
+        selfInstallId: this.installId,
+        nickname: this.nickname,
+        clientKind: this.clientKind,
+        now: Date.now()
+      })
+      this.startBackgroundTimers()
+    } catch (error) {
+      this.teardown()
+      throw error
     }
-    this.dispatch({
-      kind: 'ROOM_CREATED',
-      roomMeta,
-      selfPeerId,
-      selfInstallId: this.installId,
-      nickname: this.nickname,
-      now: Date.now()
-    })
-    this.startBackgroundTimers()
   }
 
   /** RF-06: entra pelo codigo via canal efemero com o door peer do dono. */
@@ -427,54 +644,212 @@ export class Session {
     if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
     const code = validation.code
 
-    const selfPeerId = await this.start()
-    const deadline = Date.now() + JOIN_PEER_UNAVAILABLE_RETRY_WINDOW_MS
-    let timeoutRetries = JOIN_TIMEOUT_RETRIES
+    // C4: entrar/criar que falha nao deixa member peer (WebSocket) nem porta
+    // ociosos na Home; cada nova tentativa sobe um peer novo.
+    try {
+      const selfPeerId = await this.start()
+      if (this.clientKind === CLIENT_KIND_MOBILE) await this.prepareRejoinAttempt(code)
+      const deadline = Date.now() + JOIN_PEER_UNAVAILABLE_RETRY_WINDOW_MS
+      let timeoutRetries = JOIN_TIMEOUT_RETRIES
 
-    let accept: JoinAcceptPayload | null = null
-    for (;;) {
-      try {
-        accept = await this.requestJoin(code)
-        break
-      } catch (error) {
-        // Janela de indisponibilidade do id durante transferencia de posse (R5).
-        if (error instanceof RoomNotFoundError && Date.now() < deadline) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS)
-          )
-          continue
+      let accept: JoinAcceptPayload | null = null
+      for (;;) {
+        try {
+          accept = await this.requestJoin(code)
+          break
+        } catch (error) {
+          // Janela de indisponibilidade do id durante transferencia de posse (R5).
+          if (error instanceof RoomNotFoundError && Date.now() < deadline) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, JOIN_PEER_UNAVAILABLE_RETRY_INTERVAL_MS)
+            )
+            continue
+          }
+          // O door respondeu mas a admissao nao concluiu (dono ocupado ou canal
+          // perdido no meio): uma segunda tentativa antes de desistir.
+          if (error instanceof JoinTimeoutError && timeoutRetries > 0) {
+            timeoutRetries -= 1
+            continue
+          }
+          throw error
         }
-        // O door respondeu mas a admissao nao concluiu (dono ocupado ou canal
-        // perdido no meio): uma segunda tentativa antes de desistir.
-        if (error instanceof JoinTimeoutError && timeoutRetries > 0) {
-          timeoutRetries -= 1
-          continue
-        }
-        throw error
       }
-    }
 
-    this.dispatch({
-      kind: 'ROOM_JOINED',
-      accept,
-      selfPeerId,
-      selfInstallId: this.installId,
-      now: Date.now()
-    })
-    this.startBackgroundTimers()
+      // Feature 7.4 caso 2: o `admit` novo SEMPRE copia o `clientKind` do
+      // candidato; a PROPRIA entrada sem ele prova que quem admitiu e um dono
+      // antigo. Ausencia em OUTROS membros nao e sinal (PC novo admitido por
+      // dono antigo tambem fica sem o campo).
+      const selfEntry = accept.members.find((member) => member.peerId === selfPeerId)
+      const ownerIsOutdated =
+        this.clientKind === CLIENT_KIND_MOBILE &&
+        selfEntry !== undefined &&
+        selfEntry.clientKind === undefined
+      if (ownerIsOutdated) this.outdatedExit = true
 
-    // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
-    // snapshot entra como "novo"). Discar de novo aqui abriria uma SEGUNDA
-    // DataConnection por par e derrubaria a primeira no meio da negociacao,
-    // atrasando o link em centenas de ms. Aqui so falta se apresentar: o `send`
-    // enfileira ate o canal abrir.
-    for (const member of accept.members) {
-      if (member.peerId === selfPeerId) continue
-      this.mesh.send(member.peerId, {
-        type: 'HELLO',
-        payload: { nickname: this.nickname, joinedAt: Date.now() }
+      this.dispatch({
+        kind: 'ROOM_JOINED',
+        accept,
+        selfPeerId,
+        selfInstallId: this.installId,
+        now: Date.now()
       })
+
+      if (ownerIsOutdated) {
+        await this.leaveOutdatedRoom(accept.ownerPeerId)
+        throw new OutdatedRoomError()
+      }
+      this.commitJoinContext(code, selfPeerId)
+      this.startBackgroundTimers()
+
+      // O mesh com cada membro ja foi aberto pelo `dispatch` acima (todo mundo do
+      // snapshot entra como "novo"). Discar de novo aqui abriria uma SEGUNDA
+      // DataConnection por par e derrubaria a primeira no meio da negociacao,
+      // atrasando o link em centenas de ms. Aqui so falta se apresentar: o `send`
+      // enfileira ate o canal abrir.
+      for (const member of accept.members) {
+        if (member.peerId === selfPeerId) continue
+        this.mesh.send(member.peerId, {
+          type: 'HELLO',
+          payload: { nickname: this.nickname, joinedAt: Date.now() }
+        })
+      }
+    } catch (error) {
+      this.chainFailedAttempt(code)
+      // A recusa por versao ja saiu pelo caminho voluntario com espera.
+      if (!(error instanceof OutdatedRoomError)) this.teardown()
+      throw error
     }
+  }
+
+  // --- reentrada do celular (Feature 9.1) ----------------------------------
+
+  /** Chave NOVA por tentativa; candidatos lidos SO da entrada deste codigo. */
+  private async prepareRejoinAttempt(code: string): Promise<void> {
+    const key = createRejoinKey()
+    this.rejoinKeyHash = await hashRejoinKey(key)
+    this.rejoinCandidates = [...(this.rejoinStates.get(code)?.candidates ?? [])]
+    this.attemptKey = { code, key }
+  }
+
+  /** JOIN_ACCEPT: nasce o contexto de reentrada e os candidatos zeram. */
+  private commitJoinContext(code: string, selfPeerId: string): void {
+    const attempt = this.attemptKey
+    this.attemptKey = null
+    this.rejoinCandidates = []
+    if (!attempt || attempt.code !== code) return
+    this.rejoinStates.delete(code)
+    const context: JoinContext = { code, previousPeerId: selfPeerId, key: attempt.key }
+    this.lastJoinContext = context
+    for (const listener of this.joinContextListeners) listener(context)
+  }
+
+  /**
+   * W3(c): a tentativa pode ter sido ADMITIDA com o JOIN_ACCEPT perdido. O par
+   * ENVIADO entra na frente dos candidatos (corte em 2) para a proxima.
+   */
+  private chainFailedAttempt(code: string): void {
+    const attempt = this.attemptKey
+    this.attemptKey = null
+    this.rejoinCandidates = []
+    if (!attempt || attempt.code !== code) return
+    const entry = this.rejoinStates.get(code)
+    const sent = entry?.pendingSentKey
+    if (!entry || !sent) return
+    entry.candidates = [
+      sent,
+      ...entry.candidates.filter((proof) => proof.previousPeerId !== sent.previousPeerId)
+    ].slice(0, 2)
+    entry.pendingSentKey = null
+  }
+
+  /** Entrada automatica do celular: `joinRoom` com o contexto salvo como candidato. */
+  async rejoinRoom(context: JoinContext): Promise<void> {
+    const validation = validateRoomCode(context.code)
+    if (!validation.ok) throw new Error(`Codigo invalido: ${validation.error}`)
+    const code = validation.code
+    const entry = this.rejoinStates.get(code) ?? { candidates: [], pendingSentKey: null }
+    if (!entry.candidates.some((proof) => proof.previousPeerId === context.previousPeerId)) {
+      entry.candidates = [
+        ...entry.candidates,
+        { previousPeerId: context.previousPeerId, key: context.key }
+      ].slice(0, 2)
+    }
+    this.rejoinStates.set(code, entry)
+    await this.joinRoom(code)
+  }
+
+  /** Saida explicita, kick/ban, sala encerrada ou TTL vencido: esquece a sala. */
+  clearRejoinState(rawCode: string): void {
+    const validation = validateRoomCode(rawCode)
+    const code = validation.ok ? validation.code : rawCode
+    this.rejoinStates.delete(code)
+    if (this.lastJoinContext?.code === code) this.lastJoinContext = null
+  }
+
+  getJoinContext(): JoinContext | null {
+    return this.lastJoinContext
+  }
+
+  onJoinContext(listener: (context: JoinContext) => void): () => void {
+    this.joinContextListeners.add(listener)
+    return () => this.joinContextListeners.delete(listener)
+  }
+
+  /** Repassa a carencia pos-resume aos links `up` (W2). */
+  refreshAfterResume(resumedAt: number): void {
+    this.reconnection.refreshAfterResume(resumedAt)
+  }
+
+  /**
+   * W4 + W-d: o transporte DESTE celular esta saudavel, por evidencia RECENTE
+   * (PONG depois de `resumedAt`), nao pelo status bruto `up`. Atalho do dono so
+   * se ja era dono no `pause`; posse ganha em segundo plano exige PONG da
+   * maioria; roster que encolheu so para o celular durante a pausa nao vale.
+   */
+  isTransportHealthy(resumedAt: number, pause: PauseSnapshot | null = null): boolean {
+    const state = this.state
+    if (state.phase !== 'active' || !this.peerManager.isMemberRegistered()) return false
+    const others = this.otherMemberPeerIds()
+    if (pause !== null && pause.roster.length > 0 && others.length === 0) return false
+    const isOwner = state.ownerPeerId === state.selfPeerId
+    if (isOwner && (pause === null || pause.selfIsOwner)) return true
+    const fresh = (peerId: string): boolean =>
+      (this.reconnection.lastPongAt(peerId) ?? 0) > resumedAt
+    if (!isOwner && state.ownerPeerId !== null && fresh(state.ownerPeerId)) return true
+    return others.filter(fresh).length > others.length / 2
+  }
+
+  /**
+   * Feature 7.4 caso 2: sai da sala de um dono antigo com o LEAVE ENTREGUE.
+   * Espera o link do mesh com o dono abrir (ate 3 s); aberto, o teardown so
+   * roda depois do drain + folga. Sem link no prazo, manda o LEAVE mesmo assim
+   * e o dono remove o fantasma pelo heartbeat.
+   */
+  private async leaveOutdatedRoom(ownerPeerId: string): Promise<void> {
+    const deadline = Date.now() + OUTDATED_LEAVE_LINK_DEADLINE_MS
+    while (!this.mesh.isOpen(ownerPeerId) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, MESH_DRAIN_POLL_MS))
+    }
+    const linkOpen = this.mesh.isOpen(ownerPeerId)
+    console.warn(
+      `[room] dono da sala com versao antiga: saindo (link com o dono ${linkOpen ? 'aberto' : 'nao abriu'})`
+    )
+    // A promessa nasce ANTES do LEAVE, mas o drain so comeca numa microtask
+    // depois do `leaveRoom` sincrono, ou seja, com o LEAVE ja escrito no canal.
+    this.leaveDrain = linkOpen
+      ? Promise.resolve()
+          .then(() => this.mesh.drain(ownerPeerId, OUTDATED_LEAVE_DRAIN_MAX_MS))
+          .then(() => new Promise<void>((resolve) => setTimeout(resolve, LEAVE_DRAIN_SLACK_MS)))
+      : Promise.resolve()
+    const drain = this.leaveDrain
+    this.leaveRoom()
+    await drain
+    // O `.then(teardown)` do efeito destroySession foi encadeado antes deste
+    // await: a sessao ja esta desmontada aqui. Volta ao estado ocioso.
+    this.leaveDrain = null
+    this.outdatedExit = false
+    this.state = createInitialState()
+    this.notify()
   }
 
   leaveRoom(): void {
@@ -500,7 +875,10 @@ export class Session {
   }
 
   watch(txId: string | null): void {
+    const previous = this.state.selfWatchingTxId
     this.dispatch({ kind: 'LOCAL_WATCHING', txId, now: Date.now() })
+    const next = this.state.selfWatchingTxId
+    if (previous !== next) this.mediaHooks.onSelfWatchCommitted(previous, next)
   }
 
   /** Liga ou desliga os ponteiros dos espectadores na transmissao local (RF-02). */
@@ -649,11 +1027,7 @@ export class Session {
           connection.send(
             createEnvelope(
               'JOIN_REQUEST',
-              {
-                nickname: this.nickname,
-                memberPeerId: this.peerManager.memberPeerId,
-                installId: this.installId
-              },
+              this.buildJoinRequest(),
               this.peerManager.memberPeerId,
               Date.now()
             )
@@ -672,8 +1046,8 @@ export class Session {
             return
           }
           if (result.message.type === 'JOIN_REJECT') {
-            const reason = result.message.payload.reason
-            finish(() => reject(new JoinRejectedError(reason)))
+            const { reason, nicknames } = result.message.payload
+            finish(() => reject(new JoinRejectedError(reason, nicknames ?? [])))
           }
         })
 
@@ -718,6 +1092,29 @@ export class Session {
 
       wire(this.peerManager.connectToDoor(code), `join-out:${doorId}`)
     })
+  }
+
+  /**
+   * JOIN_REQUEST com os campos aditivos (P1). Campo vazio nao vai no fio: o
+   * PC manda so `clientKind`; reentrada so existe no celular.
+   */
+  private buildJoinRequest(): JoinRequestPayload {
+    const request: JoinRequestPayload = {
+      nickname: this.nickname,
+      memberPeerId: this.peerManager.memberPeerId,
+      installId: this.installId,
+      clientKind: this.clientKind
+    }
+    if (this.rejoinKeyHash !== null) request.rejoinKeyHash = this.rejoinKeyHash
+    if (this.rejoinCandidates.length > 0) request.rejoin = this.rejoinCandidates.slice(0, 2)
+    // W3(c): grava o par ENVIADO antes de ele sair no fio.
+    const attempt = this.attemptKey
+    if (attempt) {
+      const entry = this.rejoinStates.get(attempt.code) ?? { candidates: [], pendingSentKey: null }
+      entry.pendingSentKey = { previousPeerId: request.memberPeerId, key: attempt.key }
+      this.rejoinStates.set(attempt.code, entry)
+    }
+    return request
   }
 
   /** Lado do DONO: canal efemero de admissao, so aceita JOIN_REQUEST (5c). */
@@ -822,52 +1219,16 @@ export class Session {
 
     connection.on('data', (raw: unknown) => {
       clearTimeout(idleTimer)
-      const roomMeta = this.state.roomMeta
-      if (!isOwner(this.state) || !roomMeta) {
-        connection.close()
+      // Sem provas de reentrada (todo PC, celular na primeira entrada) a
+      // resposta segue SINCRONA como sempre; com provas, espera o sha256.
+      const proofs = rejoinProofsOf(raw)
+      if (proofs.length === 0) {
+        this.answerJoinRequest(connection, raw, closeSoon, [])
         return
       }
-
-      // O candidato valida a resposta contra o peerId do DOOR, que e o peer ao
-      // qual ELE se conectou (matriz 5c), nao contra o member peer do dono.
-      const doorPeerId = toPeerId(roomMeta.code)
-
-      const decision = admit(raw, {
-        roomMeta,
-        rosterVersion: this.state.rosterVersion,
-        ownerPeerId: this.state.selfPeerId,
-        members: this.state.members,
-        banList: this.state.banList,
-        now: Date.now()
-      })
-
-      if ('reject' in decision) {
-        connection.send(createEnvelope('JOIN_REJECT', decision.reject, doorPeerId, Date.now()))
-        closeSoon()
-        return
-      }
-
-      // Identidade cruzada: o memberPeerId declarado tem que ser o peerId REAL
-      // da conexao de admissao, senao o candidato poderia se passar por outro.
-      if (decision.member.peerId !== connection.peer) {
-        connection.send(
-          createEnvelope('JOIN_REJECT', { reason: 'invalid_payload' }, doorPeerId, Date.now())
-        )
-        closeSoon()
-        return
-      }
-
-      connection.send(createEnvelope('JOIN_ACCEPT', decision.accept, doorPeerId, Date.now()))
-      this.dispatch({
-        kind: 'OWNER_ADMIT',
-        member: decision.member,
-        members: decision.accept.members,
-        rosterVersion: decision.accept.rosterVersion,
-        now: Date.now()
-      })
-      this.reconnection.track(decision.member.peerId)
-      this.mediaHooks.onMemberJoined(decision.member.peerId)
-      closeSoon()
+      void hashRejoinProofs(proofs).then((hashes) =>
+        this.answerJoinRequest(connection, raw, closeSoon, hashes)
+      )
     })
 
     connection.on('close', () => {
@@ -880,6 +1241,72 @@ export class Session {
       disposeIce()
       markDone()
     })
+  }
+
+  /**
+   * Decide e responde um JOIN_REQUEST no canal de admissao. Com provas de
+   * reentrada (Feature 7.2) roda DEPOIS do sha256: o estado e lido aqui, apos a
+   * espera, e o `admit` segue sincrono e puro.
+   */
+  private answerJoinRequest(
+    connection: DataConnection,
+    raw: unknown,
+    closeSoon: () => void,
+    rejoinHashesOfRequest: Array<{ previousPeerId: string; hash: string | null }>
+  ): void {
+    const roomMeta = this.state.roomMeta
+    if (!isOwner(this.state) || !roomMeta) {
+      connection.close()
+      return
+    }
+
+    // O candidato valida a resposta contra o peerId do DOOR, que e o peer ao
+    // qual ELE se conectou (matriz 5c), nao contra o member peer do dono.
+    const doorPeerId = toPeerId(roomMeta.code)
+
+    const decision = admit(raw, {
+      roomMeta,
+      rosterVersion: this.state.rosterVersion,
+      ownerPeerId: this.state.selfPeerId,
+      members: this.state.members,
+      banList: this.state.banList,
+      now: Date.now(),
+      rejoinHashesOfRequest,
+      outdatedMemberNicknames: outdatedMemberNicknames(this.state)
+    })
+
+    if ('reject' in decision) {
+      connection.send(createEnvelope('JOIN_REJECT', decision.reject, doorPeerId, Date.now()))
+      closeSoon()
+      return
+    }
+
+    // Identidade cruzada: o memberPeerId declarado tem que ser o peerId REAL
+    // da conexao de admissao, senao o candidato poderia se passar por outro.
+    if (decision.member.peerId !== connection.peer) {
+      connection.send(
+        createEnvelope('JOIN_REJECT', { reason: 'invalid_payload' }, doorPeerId, Date.now())
+      )
+      closeSoon()
+      return
+    }
+
+    connection.send(createEnvelope('JOIN_ACCEPT', decision.accept, doorPeerId, Date.now()))
+    // Com substituicao, o `dispatch` ja solta o fantasma: o diff de membros
+    // chama `onMemberLeft` e o efeito `closeConnection` faz o `untrack`.
+    this.dispatch({
+      kind: 'OWNER_ADMIT',
+      member: decision.member,
+      members: decision.accept.members,
+      rosterVersion: decision.accept.rosterVersion,
+      ...(decision.replacedPeerId !== undefined
+        ? { replacedPeerId: decision.replacedPeerId }
+        : {}),
+      now: Date.now()
+    })
+    this.reconnection.track(decision.member.peerId)
+    this.mediaHooks.onMemberJoined(decision.member.peerId)
+    closeSoon()
   }
 
   // --- mesh ----------------------------------------------------------------
@@ -929,11 +1356,48 @@ export class Session {
     const target = this.state.members.find(
       (member) => member.peerId !== this.state.selfPeerId && message.includes(member.peerId)
     )
-    if (!target) return
+    if (!target) {
+      this.closeUnreachableLinks(message)
+      return
+    }
     this.reconnection.markGone(target.peerId)
   }
 
+  /**
+   * S1: discagem do mesh para um peerId que NAO e do roster e que a sinalizacao
+   * diz nao existir. O PeerJS nao fecha a DataConnection sozinho, e cada uma
+   * segurava 1 RTCPeerConnection e ~4 UDP para sempre (medido na M3). So fecha
+   * link que nunca abriu: um canal aberto e prova de par vivo (RF-B14).
+   */
+  private closeUnreachableLinks(message: string): void {
+    for (const peerId of this.mesh.knownPeerIds) {
+      if (peerId === this.state.selfPeerId || !message.includes(peerId)) continue
+      if (this.mesh.isOpen(peerId)) continue
+      if (this.state.members.some((member) => member.peerId === peerId)) continue
+      this.reconnection.untrack(peerId)
+      this.mesh.close(peerId)
+    }
+  }
+
+  /**
+   * D20 (5.1d): no `onOpen` do mesh, manda ao par o PROPRIO WATCHING_UPDATE
+   * atual. Valor lido agora (nunca um valor guardado); idempotente no
+   * receptor. Logo apos uma entrada o valor e null e nada sai.
+   */
+  private resendOwnWatching(peerId: string): void {
+    const { phase, selfWatchingTxId, selfPeerId, members } = this.state
+    if (phase !== 'active' || selfWatchingTxId === null) return
+    if (peerId === selfPeerId || !members.some((member) => member.peerId === peerId)) return
+    this.mesh.send(peerId, {
+      type: 'WATCHING_UPDATE',
+      payload: { watchingTxId: selfWatchingTxId }
+    })
+  }
+
   private handleMeshMessage(from: string, message: ProtocolMessage): void {
+    this.receivedByType.set(message.type, (this.receivedByType.get(message.type) ?? 0) + 1)
+    const byPeerKey = `${message.type}|${from}`
+    this.receivedByTypeAndPeer.set(byPeerKey, (this.receivedByTypeAndPeer.get(byPeerKey) ?? 0) + 1)
     // Heartbeat nao passa pelo reducer: e puro transporte.
     if (message.type === 'PING') {
       if (this.state.members.some((member) => member.peerId === from)) {
@@ -961,6 +1425,7 @@ export class Session {
   dispatch(event: RoomEvent): void {
     const previousMembers = this.state.members.map((member) => member.peerId)
     const previousTxIds = Object.keys(this.state.transmissions)
+    const previousWatching = this.state.watching
     const result = reduce(this.state, event)
     this.state = result.state
     this.runEffects(result.effects)
@@ -981,6 +1446,26 @@ export class Session {
       this.mediaHooks.onMemberJoined(peerId)
     }
 
+    // Membros que sairam do roster: a midia solta a chamada de saida e o que
+    // tinha guardado daquele par (C1), antes de qualquer listener ver o estado.
+    const current = this.state.members.map((member) => member.peerId)
+    for (const peerId of previousMembers) {
+      if (peerId === this.state.selfPeerId || current.includes(peerId)) continue
+      this.mediaHooks.onMemberLeft(peerId)
+    }
+
+    // D8: assinatura por assistir. So quando o valor MUDA (reenvio igual do
+    // `resendOwnWatching` nao rechama ninguem).
+    if (previousWatching !== this.state.watching) {
+      for (const member of this.state.members) {
+        const peerId = member.peerId
+        if (peerId === this.state.selfPeerId) continue
+        const next = this.state.watching[peerId] ?? null
+        if ((previousWatching[peerId] ?? null) === next) continue
+        this.mediaHooks.onWatchingChanged(peerId, next)
+      }
+    }
+
     this.notify()
   }
 
@@ -988,9 +1473,13 @@ export class Session {
     for (const effect of effects) {
       switch (effect.kind) {
         case 'playSound':
+          if (this.outdatedExit) break
+          this.countEffect(`sound:${effect.sound}`)
           playSound(effect.sound)
           break
         case 'showToast':
+          if (this.outdatedExit) break
+          this.countEffect(`toast:${effect.text}`)
           this.emitToast(effect.tone, effect.text)
           break
         case 'send':
@@ -1005,6 +1494,7 @@ export class Session {
           this.rttByPeer.delete(effect.peerId)
           break
         case 'log':
+          if (effect.counter !== undefined) this.countEffect(effect.counter)
           if (effect.level === 'warn') console.warn('[room]', effect.text)
           else console.info('[room]', effect.text)
           break
@@ -1021,7 +1511,10 @@ export class Session {
           this.mediaHooks.stopLocal(effect.reason)
           break
         case 'destroySession':
-          setTimeout(() => this.teardown(), 300)
+          // Saida com LEAVE que PRECISA chegar (7.4 caso 2): o teardown espera
+          // o drain do link em vez do prazo fixo.
+          if (this.leaveDrain !== null) void this.leaveDrain.then(() => this.teardown())
+          else setTimeout(() => this.teardown(), 300)
           break
       }
     }
@@ -1045,6 +1538,8 @@ export class Session {
       // em `createRoom`, onde `unavailable-id` significa mesmo "codigo em uso".
       await registration
     } catch (error) {
+      // Cancelado por saida ou por nova transferencia de posse: silencioso (C3).
+      if (error instanceof DoorRegistrationCancelledError) return
       if (error instanceof RoomCodeUnavailableError || error instanceof SignalingError) {
         // O peer-manager continua tentando reabrir a porta em background; este
         // aviso e so para o dono nao achar que ja pode passar o codigo adiante.
@@ -1252,6 +1747,27 @@ if (typeof window !== 'undefined') {
     checkHealth: () => session.checkSignalingHealth(),
     health: () => session.getHealth(),
     codecs: () => describeCodecProbe(),
-    codecRoom: () => session.getState().decodeCapabilities
+    codecRoom: () => session.getState().decodeCapabilities,
+    // Sonda de portas: resumo da sala para registrar a evidencia de uma parada
+    // de cenario (quem esta no roster, quais transmissoes e quais links abertos).
+    roomSummary: () => session.debugRoomSummary(),
+    // D20: contadores e trilha da corrida de direcao do mesh e contagem de
+    // efeitos (som/toast) para provar entrega sem duplicata.
+    meshStats: () => session.debugMeshStats(),
+    meshTrace: () => session.debugMeshTrace(),
+    effectCounts: () => session.debugEffectCounts(),
+    // Sonda de portas (M3, S1): disca pelo MESMO caminho do mesh para um peerId
+    // qualquer (inexistente no teste). So dentro de sala.
+    dial: (peerId: string): boolean => session.debugDial(peerId),
+    // E2E 13.4 (AC-A07): contador de mensagens recebidas por tipo e remetente.
+    messageCount: (type: string, from?: string): number => session.debugMessageCount(type, from),
+    // Sonda de portas (M1): sobe e derruba um member peer sem sala, so fora de
+    // sala (dentro dela o `reset` derrubaria a sessao do usuario).
+    memberPeerCycle: async (): Promise<boolean> => {
+      if (session.getState().phase === 'active') return false
+      await session.start()
+      session.reset()
+      return true
+    }
   }
 }

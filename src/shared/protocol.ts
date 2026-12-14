@@ -21,6 +21,7 @@ export type MessageType =
   | 'PONG'
   | 'CURSOR_MOVE'
   | 'CURSOR_END'
+  | 'MEDIA_CUT'
 
 export interface Envelope<T = unknown> {
   v: typeof PROTOCOL_VERSION
@@ -30,6 +31,12 @@ export interface Envelope<T = unknown> {
   /** epoch ms do remetente, informativo. */
   ts: number
   payload: T
+  /**
+   * D20: sequencia do remetente no mesh (inteiro > 0, crescente, contador da
+   * instancia). Opcional: cliente antigo nao manda e ignora. O receptor descarta
+   * `seq` menor ou igual ao ultimo aceito daquele par (copia do reenvio).
+   */
+  seq?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -42,6 +49,14 @@ export interface RosterMember {
   nickname: string
   joinedAt: number
   isOwner: boolean
+  /**
+   * 'desktop' | 'mobile' (`CLIENT_KIND_*` em config.ts). Tipo ABERTO e opcional:
+   * ausente = admitido por um dono antigo (ou cliente antigo). Valor
+   * desconhecido vale como desktop para as regras de midia.
+   */
+  clientKind?: string
+  /** sha256 base64url da chave de reentrada desta sessao (so celular). */
+  rejoinKeyHash?: string
 }
 
 /** O nickname e apenas rotulo de UI; a chave do banimento e o installId. */
@@ -72,7 +87,16 @@ export type RosterChangeKind =
   | 'timeout'
   | 'nickname'
   | 'transfer'
-export type JoinRejectReason = 'room_full' | 'banned' | 'version_mismatch' | 'invalid_payload'
+/**
+ * `outdated_member` (mobile-viewer) so e enviado a candidato `clientKind ===
+ * 'mobile'` (sempre versao nova). Enum FECHADO: PC antigo nunca recebe.
+ */
+export type JoinRejectReason =
+  | 'room_full'
+  | 'banned'
+  | 'version_mismatch'
+  | 'invalid_payload'
+  | 'outdated_member'
 export type ModRemoveMode = 'kick' | 'ban'
 export type TxStopReason = 'manual' | 'source_switch' | 'leaving'
 
@@ -84,6 +108,21 @@ export interface JoinRequestPayload {
   nickname: string
   memberPeerId: string
   installId: string
+  /** 'desktop' | 'mobile'. Ausente = cliente antigo. Tipo aberto. */
+  clientKind?: string
+  /** sha256 base64url da chave de reentrada desta sessao (so celular). */
+  rejoinKeyHash?: string
+  /**
+   * Reentrada: peerIds anteriores + chaves em claro (so vao ao dono). Ate 2
+   * itens, mais recente primeiro: cobre a tentativa admitida cujo JOIN_ACCEPT
+   * se perdeu.
+   */
+  rejoin?: RejoinProof[]
+}
+
+export interface RejoinProof {
+  previousPeerId: string
+  key: string
 }
 
 export interface JoinAcceptPayload {
@@ -96,6 +135,8 @@ export interface JoinAcceptPayload {
 
 export interface JoinRejectPayload {
   reason: JoinRejectReason
+  /** So com `outdated_member`: apelidos dos PCs desatualizados (ate 8). */
+  nicknames?: string[]
 }
 
 export interface HelloPayload {
@@ -179,6 +220,12 @@ export interface QualityUpdatePayload {
    * como ['VP8'].
    */
   decodes?: string[]
+  /**
+   * 'desktop' | 'mobile' de quem manda (mobile-viewer). Todo cliente novo manda
+   * a cada tick; QUALITY_UPDATE SEM o campo = evidencia positiva de cliente
+   * antigo (a v0.5.2 manda este tick sem ele). Tipo aberto.
+   */
+  clientKind?: string
 }
 
 export interface ModRemovePayload {
@@ -188,6 +235,13 @@ export interface ModRemovePayload {
 export interface OwnerTransferPayload {
   newOwnerPeerId: string
   rosterVersion: number
+}
+
+/** Transmissor -> UM celular: a copia daquele celular foi cortada. */
+export interface MediaCutPayload {
+  txId: string
+  /** Tipo aberto. Conhecido: 'sender_cpu'. */
+  reason: string
 }
 
 export type LeavePayload = Record<string, never>
@@ -216,6 +270,7 @@ export interface PayloadByType {
   PONG: PongPayload
   CURSOR_MOVE: CursorMovePayload
   CURSOR_END: CursorEndPayload
+  MEDIA_CUT: MediaCutPayload
 }
 
 /** Mensagem ja validada, sem o envelope de transporte. */
@@ -273,7 +328,8 @@ const JOIN_REJECT_REASONS: readonly JoinRejectReason[] = [
   'room_full',
   'banned',
   'version_mismatch',
-  'invalid_payload'
+  'invalid_payload',
+  'outdated_member'
 ]
 const MOD_REMOVE_MODES: readonly ModRemoveMode[] = ['kick', 'ban']
 const TX_STOP_REASONS: readonly TxStopReason[] = ['manual', 'source_switch', 'leaving']
@@ -295,8 +351,39 @@ export const MESSAGE_TYPES: readonly MessageType[] = [
   'PING',
   'PONG',
   'CURSOR_MOVE',
-  'CURSOR_END'
+  'CURSOR_END',
+  'MEDIA_CUT'
 ]
+
+/** Tamanho maximo de `clientKind` (tipo aberto, mas limitado). */
+export const CLIENT_KIND_MAX_LENGTH = 16
+/** Tamanho maximo de `MEDIA_CUT.reason`. */
+export const MEDIA_CUT_REASON_MAX_LENGTH = 32
+/** Itens de `JOIN_REQUEST.rejoin` (mais recente primeiro). */
+export const REJOIN_PROOFS_MAX = 2
+/** `JOIN_REJECT.nicknames`: ate 8 apelidos de ate 24 chars. */
+export const OUTDATED_NICKNAMES_MAX = 8
+export const OUTDATED_NICKNAME_MAX_LENGTH = 24
+
+/** 32 bytes (chave) ou sha256 (hash) em base64url sem padding = 43 chars. */
+const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/
+
+function isBase64Url43(value: unknown): value is string {
+  return isString(value) && BASE64URL_43.test(value)
+}
+
+function isOptionalClientKind(value: unknown): boolean {
+  return value === undefined || (isString(value) && value.length <= CLIENT_KIND_MAX_LENGTH)
+}
+
+function isRejoinProof(value: unknown): value is RejoinProof {
+  return (
+    isRecord(value) &&
+    isString(value['previousPeerId']) &&
+    value['previousPeerId'].length > 0 &&
+    isBase64Url43(value['key'])
+  )
+}
 
 export function isRosterMember(value: unknown): value is RosterMember {
   return (
@@ -306,7 +393,10 @@ export function isRosterMember(value: unknown): value is RosterMember {
     isString(value['installId']) &&
     isString(value['nickname']) &&
     isFiniteNumber(value['joinedAt']) &&
-    isBoolean(value['isOwner'])
+    isBoolean(value['isOwner']) &&
+    // Aditivos e ABERTOS: ausente ou string. Cliente antigo nao olha os campos.
+    (value['clientKind'] === undefined || isString(value['clientKind'])) &&
+    (value['rejoinKeyHash'] === undefined || isString(value['rejoinKeyHash']))
   )
 }
 
@@ -330,7 +420,13 @@ export function isJoinRequestPayload(value: unknown): value is JoinRequestPayloa
     isString(value['memberPeerId']) &&
     value['memberPeerId'].length > 0 &&
     isString(value['installId']) &&
-    value['installId'].length > 0
+    value['installId'].length > 0 &&
+    isOptionalClientKind(value['clientKind']) &&
+    (value['rejoinKeyHash'] === undefined || isBase64Url43(value['rejoinKeyHash'])) &&
+    (value['rejoin'] === undefined ||
+      (isArrayOf(value['rejoin'], isRejoinProof) &&
+        value['rejoin'].length >= 1 &&
+        value['rejoin'].length <= REJOIN_PROOFS_MAX))
   )
 }
 
@@ -346,7 +442,14 @@ export function isJoinAcceptPayload(value: unknown): value is JoinAcceptPayload 
 }
 
 export function isJoinRejectPayload(value: unknown): value is JoinRejectPayload {
-  return isRecord(value) && isOneOf(value['reason'], JOIN_REJECT_REASONS)
+  return (
+    isRecord(value) &&
+    isOneOf(value['reason'], JOIN_REJECT_REASONS) &&
+    (value['nicknames'] === undefined ||
+      (isArrayOf(value['nicknames'], isString) &&
+        value['nicknames'].length <= OUTDATED_NICKNAMES_MAX &&
+        value['nicknames'].every((nickname) => nickname.length <= OUTDATED_NICKNAME_MAX_LENGTH)))
+  )
 }
 
 export function isHelloPayload(value: unknown): value is HelloPayload {
@@ -432,7 +535,8 @@ export function isQualityUpdatePayload(value: unknown): value is QualityUpdatePa
     (value['inboundBitrateKbps'] === null || isFiniteNumber(value['inboundBitrateKbps'])) &&
     // Aditivo e ABERTO pelo mesmo motivo do `videoCodec`: array de string basta,
     // nada de enum fechado aqui.
-    (value['decodes'] === undefined || isArrayOf(value['decodes'], isString))
+    (value['decodes'] === undefined || isArrayOf(value['decodes'], isString)) &&
+    isOptionalClientKind(value['clientKind'])
   )
 }
 
@@ -457,6 +561,16 @@ export function isPingPayload(value: unknown): value is PingPayload {
   return isRecord(value) && isFiniteNumber(value['seq'])
 }
 
+export function isMediaCutPayload(value: unknown): value is MediaCutPayload {
+  return (
+    isRecord(value) &&
+    isString(value['txId']) &&
+    value['txId'].length > 0 &&
+    isString(value['reason']) &&
+    value['reason'].length <= MEDIA_CUT_REASON_MAX_LENGTH
+  )
+}
+
 const PAYLOAD_GUARDS: { [K in MessageType]: (value: unknown) => value is PayloadByType[K] } = {
   JOIN_REQUEST: isJoinRequestPayload,
   JOIN_ACCEPT: isJoinAcceptPayload,
@@ -474,7 +588,8 @@ const PAYLOAD_GUARDS: { [K in MessageType]: (value: unknown) => value is Payload
   PING: isPingPayload,
   PONG: isPingPayload,
   CURSOR_MOVE: isCursorMovePayload,
-  CURSOR_END: isCursorEndPayload
+  CURSOR_END: isCursorEndPayload,
+  MEDIA_CUT: isMediaCutPayload
 }
 
 /** Verifica apenas a casca do envelope, sem olhar o payload. */
@@ -501,7 +616,7 @@ export type EnvelopeRejectReason =
   | 'from_mismatch'
 
 export type EnvelopeValidation =
-  | { ok: true; message: ProtocolMessage; from: string; ts: number }
+  | { ok: true; message: ProtocolMessage; from: string; ts: number; seq: number | null }
   | { ok: false; reason: EnvelopeRejectReason }
 
 /**
@@ -523,11 +638,17 @@ export function validateEnvelope(raw: unknown, expectedFrom: string): EnvelopeVa
   const payload: unknown = raw['payload']
   if (!guard(payload)) return { ok: false, reason: 'invalid_payload' }
 
+  // D20: `seq` invalido vale como ausente; nunca rejeita o envelope.
+  const rawSeq = raw['seq']
+  const seq =
+    typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : null
+
   return {
     ok: true,
     message: { type, payload } as ProtocolMessage,
     from: raw['from'],
-    ts: raw['ts']
+    ts: raw['ts'],
+    seq
   }
 }
 
@@ -536,7 +657,10 @@ export function createEnvelope<K extends MessageType>(
   type: K,
   payload: PayloadByType[K],
   from: string,
-  now: number
+  now: number,
+  seq?: number
 ): Envelope<PayloadByType[K]> {
-  return { v: PROTOCOL_VERSION, type, from, ts: now, payload }
+  return seq === undefined
+    ? { v: PROTOCOL_VERSION, type, from, ts: now, payload }
+    : { v: PROTOCOL_VERSION, type, from, ts: now, payload, seq }
 }

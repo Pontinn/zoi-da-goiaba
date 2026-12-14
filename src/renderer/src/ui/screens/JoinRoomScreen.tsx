@@ -3,13 +3,19 @@
 import { useId, useRef, useState, type CSSProperties } from 'react'
 import { ROOM_CODE_MAX_LENGTH } from '@shared/config'
 import { normalize, validateRoomCode } from '../../core/room-code'
-import { JoinRejectedError, JoinTimeoutError, RoomNotFoundError, session } from '../../services/session'
+import {
+  JoinRejectedError,
+  JoinTimeoutError,
+  OutdatedRoomError,
+  RoomNotFoundError,
+  session
+} from '../../services/session'
 import { useAppStore } from '../../store/app-store'
 import { Button, IconButton } from '../components/Button'
 import { TextInput } from '../components/TextInput'
 import { ArrowLeftIcon, PasteIcon } from '../components/icons'
 import { closeDoors, openDoors } from '../components/DoorsTransition'
-import { readText } from '../clipboard'
+import { isPasteSupported, PASTE_FAILURE_TEXT, readText } from '../clipboard'
 import { rememberLastRoom } from '../last-room'
 import { ROOM_CODE_MESSAGES } from '../validation'
 
@@ -31,7 +37,7 @@ export function JoinRoomScreen(): JSX.Element {
     const text = await readText()
     const pasted = text === null ? '' : toFieldValue(text).slice(0, ROOM_CODE_MAX_LENGTH)
     if (!pasted) {
-      pushToast('warning', 'Nao consegui ler a area de transferencia; use Ctrl+V.')
+      pushToast('warning', PASTE_FAILURE_TEXT)
       inputRef.current?.focus()
       return
     }
@@ -64,7 +70,8 @@ export function JoinRoomScreen(): JSX.Element {
       if (
         error instanceof JoinRejectedError ||
         error instanceof RoomNotFoundError ||
-        error instanceof JoinTimeoutError
+        error instanceof JoinTimeoutError ||
+        error instanceof OutdatedRoomError
       ) {
         setError(error.message)
       } else {
@@ -111,6 +118,10 @@ export function JoinRoomScreen(): JSX.Element {
                   maxLength={ROOM_CODE_MAX_LENGTH}
                   placeholder="ex: goiaba-4f2k"
                   data-testid="join-code-input"
+                  onFocus={(event) => {
+                    // Celular: o teclado virtual nao cobre o campo (rev 6).
+                    if (__ZOI_MOBILE__) event.currentTarget.scrollIntoView({ block: 'center' })
+                  }}
                   onChange={(event) => {
                     setCode(toFieldValue(event.target.value))
                     if (error) setError(null)
@@ -121,16 +132,18 @@ export function JoinRoomScreen(): JSX.Element {
                   error={error}
                   hint="Maiusculas e minusculas dao no mesmo."
                 />
-                <div className="z-code-row__buttons">
-                  <IconButton
-                    label="Colar codigo"
-                    onClick={() => void paste()}
-                    disabled={joining}
-                    data-testid="join-code-paste"
-                  >
-                    <PasteIcon size={18} />
-                  </IconButton>
-                </div>
+                {isPasteSupported() ? (
+                  <div className="z-code-row__buttons">
+                    <IconButton
+                      label="Colar codigo"
+                      onClick={() => void paste()}
+                      disabled={joining}
+                      data-testid="join-code-paste"
+                    >
+                      <PasteIcon size={18} />
+                    </IconButton>
+                  </div>
+                ) : null}
               </div>
             </div>
           </div>

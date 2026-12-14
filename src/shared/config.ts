@@ -29,6 +29,35 @@ export const MESH_CONNECT_RETRY_INTERVAL_MS = 5_000
  */
 export const MESH_RACE_GRACE_MS = 1_500
 
+/**
+ * Trilha da corrida de direcao do mesh (D20): ultimos eventos guardados em
+ * memoria, so para diagnostico (`__zoiDebug.meshTrace`). Ao passar do teto o
+ * mais antigo sai.
+ */
+export const MESH_RACE_TRACE_MAX = 200
+
+/**
+ * Mensagens de ESTADO escritas durante a corrida de direcao do mesh, guardadas
+ * por par para reenvio na troca de link (D20). Acima disso o excedente nao e
+ * guardado e conta `raceLogOverflow`.
+ */
+export const MESH_RACE_RESEND_MAX = 64
+
+/**
+ * Fechamento de link do mesh com `flush`: o PeerJS so envia o aviso de
+ * fechamento e NAO fecha localmente (o outro lado e quem fecha). Se o outro
+ * lado nao responder (caiu sem sair), o link e fechado localmente depois desta
+ * folga, que da tempo de a ultima mensagem (ex.: MOD_REMOVE) chegar antes.
+ */
+export const MESH_CLOSE_FLUSH_GRACE_MS = 2_000
+
+/**
+ * Guarda do handshake de fechamento da janela: o main espera o renderer sair da
+ * sala (LEAVE pelo mesh) por no maximo este tempo e fecha mesmo sem resposta,
+ * para um renderer travado nunca prender o app aberto.
+ */
+export const APP_CLOSE_LEAVE_TIMEOUT_MS = 1_500
+
 /** Re-dial durante a janela de reconexao. */
 export const RECONNECT_REDIAL_INTERVAL_MS = 3_000
 
@@ -98,6 +127,32 @@ export const QUALITY_BAD_MIN_PACKET_LOSS = 0.05
 export const CODEC_CPU_WARMUP_SAMPLES = 3
 /** Amostras CONSECUTIVAS de 'cpu' que configuram saturacao persistente (12s). */
 export const CODEC_CPU_PERSISTENT_SAMPLES = 4
+/**
+ * A18 "o celular paga primeiro": degraus da copia mobile sob CPU apertada no
+ * transmissor (todas as copias mobile juntas). Nivel 0 = parametros do preset.
+ * `maxFramerate`/`maxBitrate` finais = min(preset, teto).
+ */
+export const MOBILE_COPY_LEVELS: readonly {
+  scaleResolutionDownBy: number
+  maxFramerateCap: number
+  maxBitrateCap: number
+}[] = [
+  { scaleResolutionDownBy: 1, maxFramerateCap: Infinity, maxBitrateCap: Infinity },
+  { scaleResolutionDownBy: 1.5, maxFramerateCap: 30, maxBitrateCap: 2_500_000 },
+  { scaleResolutionDownBy: 2, maxFramerateCap: 20, maxBitrateCap: 1_200_000 }
+]
+/** Amostras SEM cpu (9 s) exigidas para chamar de novo um celular cortado (RF-A47). */
+export const MOBILE_RECALL_CLEAR_SAMPLES = 3
+/** RNF-03: janela de estabilidade de uma troca de transmissao no celular. */
+export const MOBILE_SWITCH_SETTLE_MS = 3_000
+/** Feature 9.1: espera apos o `resume` antes de julgar a saude do transporte (exige PONG novo). */
+export const MOBILE_RESUME_PROBE_MS = 3_000
+/** Feature 9.1: tentativas de reentrada automatica (finitas; depois, aviso com "Tentar de novo"). */
+export const MOBILE_REJOIN_MAX_ATTEMPTS = 3
+/** Feature 9.1: intervalo entre tentativas de reentrada. */
+export const MOBILE_REJOIN_RETRY_INTERVAL_MS = 3_000
+/** Feature 9.1 (RF-A51): validade do `zoi:rejoin` salvo depois que o app saiu do primeiro plano. */
+export const MOBILE_REJOIN_SESSION_TTL_MS = 120_000
 /** Teto de rebaixamentos por CPU numa mesma transmissao (evita cadeia de redials). */
 export const CODEC_MAX_DOWNGRADES = 2
 /** Cadencia do log periodico de codec por conexao (5 amostras = 15s). */
@@ -111,6 +166,17 @@ export const CODEC_MEMBER_GRACE_MS = 6_000
 
 /** Espera pelo TX_START correspondente ao metadata de uma chamada de midia. */
 export const CALL_METADATA_WAIT_MS = 5_000
+
+/**
+ * Prazo para uma chamada de midia de SAIDA ser respondida. Janela legitima: o
+ * espectador espera ate `CALL_METADATA_WAIT_MS` (5 s) pelo TX_START antes de
+ * atender, mais o trajeto da resposta pela sinalizacao publica. 15 s = 5 s +
+ * margem de 10 s. Sem resposta depois disso a chamada e fechada (porta liberada).
+ */
+export const OUTGOING_ANSWER_TIMEOUT_MS = 15_000
+
+/** Mesmo raciocinio para a chamada reversa (pull): o transmissor atende na hora. */
+export const PULL_ANSWER_TIMEOUT_MS = 15_000
 
 /**
  * Diagnostico de ICE. A `peerConnection` de um objeto do PeerJS pode demorar
@@ -233,3 +299,37 @@ export const POINTER_LOG_INTERVAL_MS = 10_000
 export const AUDIO_LOG_WINDOW_MS = 10_000
 export const AUDIO_FADE_MS = 1
 export const AUDIO_MAX_SKIP_MS = 200
+
+/**
+ * Viewer movel (feature mobile-viewer).
+ *
+ * `MIN_WEBVIEW_MAJOR`: versao minima do Chromium do Android System WebView
+ * (Chromium 120, dez/2023). Cobre todas as APIs que o renderer usa e permite o
+ * `build.target: 'chrome120'` do bundle movel. O `mobile-public/webview-gate.js`
+ * (ES5, sem modulo) carrega a propria copia deste numero; um teste unitario
+ * compara os dois.
+ */
+export const MIN_WEBVIEW_MAJOR = 120
+
+/**
+ * Tipo de cliente anunciado no protocolo (`clientKind`, aditivo e opcional).
+ * Tipo ABERTO no fio: valor desconhecido vale como desktop para as regras de
+ * midia; ausente = cliente antigo.
+ */
+export const CLIENT_KIND_DESKTOP = 'desktop'
+export const CLIENT_KIND_MOBILE = 'mobile'
+
+/**
+ * Celular admitido por um DONO antigo (Feature 7.4 caso 2): prazo para o link
+ * do mesh com o dono abrir antes de mandar o LEAVE.
+ */
+export const OUTDATED_LEAVE_LINK_DEADLINE_MS = 3_000
+/** Prazo do `Mesh.drain` do LEAVE para o dono antigo. */
+export const OUTDATED_LEAVE_DRAIN_MAX_MS = 1_000
+/**
+ * Folga depois do `drain` antes do teardown: `bufferedAmount` 0 significa
+ * entregue ao SCTP, nao recebido pelo outro lado (hipotese, nao medida).
+ */
+export const LEAVE_DRAIN_SLACK_MS = 150
+/** Intervalo de checagem do `Mesh.drain` e da espera do link. */
+export const MESH_DRAIN_POLL_MS = 20

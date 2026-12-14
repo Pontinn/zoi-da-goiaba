@@ -18,7 +18,11 @@ import {
   CODEC_MEMBER_GRACE_MS,
   ICE_ATTACH_MAX_ATTEMPTS,
   ICE_ATTACH_RETRY_INTERVAL_MS,
-  MEDIA_STALL_TIMEOUT_MS
+  MEDIA_STALL_TIMEOUT_MS,
+  MOBILE_COPY_LEVELS,
+  MOBILE_RECALL_CLEAR_SAMPLES,
+  OUTGOING_ANSWER_TIMEOUT_MS,
+  PULL_ANSWER_TIMEOUT_MS
 } from '@shared/config'
 import type { AudioExclusionUnavailableReason, ZoiApi } from '@shared/ipc'
 import { PRESETS } from '@shared/presets'
@@ -34,6 +38,8 @@ import {
   isForceVp8,
   subscribeForceVp8
 } from './codec-capabilities'
+import { findMember, isMobileMember } from '../core/room-state'
+import { IS_MOBILE } from '../platform'
 import { cursorHub } from './cursor-hub'
 import { observePeerJsIce, shortPeerId } from './ice-diagnostics'
 import { session, type MediaHooks, type Session } from './session'
@@ -126,6 +132,8 @@ interface PullCall {
   call: MediaConnection
   stream: MediaStream
   release: () => void
+  /** Prazo de atendimento da reversa (C1c). */
+  answerTimer: ReturnType<typeof setTimeout> | null
 }
 
 function stopTracks(stream: MediaStream): void {
@@ -190,6 +198,12 @@ export function createDummyStream(): PullStream | null {
 interface OutgoingCall {
   call: MediaConnection
   disposeIce: () => void
+  /** Prazo de atendimento (C1); `null` em chamada ja atendida (pull). */
+  answerTimer: ReturnType<typeof setTimeout> | null
+  /** D7: codec desta copia (celular: o dele, CONGELADO; PC: o da sala). */
+  codec: VideoCodecId
+  /** A18: degrau da copia do celular; `null` em copia de PC (preset puro). */
+  mobileLevel: number | null
 }
 
 /**
@@ -242,6 +256,14 @@ export class MediaManager implements MediaHooks {
   private samplesSinceCodecChange = 0
   /** Rebaixamentos por CPU nesta transmissao (teto CODEC_MAX_DOWNGRADES). */
   private downgrades = 0
+  /** A18: degrau atual das copias mobile desta transmissao (0..2). */
+  private mobileLevel = 0
+  /** A18: celulares cortados por CPU nesta transmissao. */
+  private readonly mobileCut = new Set<string>()
+  /** A18/RF-A47: amostras consecutivas SEM cpu (volta do celular cortado). */
+  private nonCpuStreak = 0
+  /** Diagnostico (`__zoiDebugMedia.simulateCpuLimited`): toda amostra de saida vale 'cpu'. */
+  private debugCpuLimited = false
   private readonly pendingCalls: PendingCall[] = []
   private pendingTimer: ReturnType<typeof setInterval> | null = null
   private readonly streamsListeners = new Set<StreamsListener>()
@@ -252,7 +274,9 @@ export class MediaManager implements MediaHooks {
     /** Injetavel nos testes: o canvas e o AudioContext so existem no renderer. */
     private readonly createPullStream: () => PullStream | null = createDummyStream,
     /** Injetavel nos testes: depende de IPC e do breakout box do Chromium. */
-    private readonly audioExclusion: AudioExclusionClient = createAudioExclusionClient()
+    private readonly audioExclusion: AudioExclusionClient = createAudioExclusionClient(),
+    /** Injetavel nos testes: esta instancia roda no celular (lado receptor de D8). */
+    private readonly isMobile: boolean = IS_MOBILE
   ) {
     // Ligar o escape durante uma transmissao rebaixa para VP8 na hora. Desligar
     // NAO promove nada: o codec so desce durante uma transmissao (regra
@@ -311,6 +335,60 @@ export class MediaManager implements MediaHooks {
     for (const listener of this.streamsListeners) listener(snapshot)
   }
 
+  // --- assinatura por assistir (D8) ----------------------------------------
+
+  /** Membro do roster que se declarou celular. */
+  private isMobileReceiver(peerId: string): boolean {
+    return isMobileMember(findMember(this.session.getState(), peerId))
+  }
+
+  /**
+   * D8: o celular so recebe a transmissao que esta assistindo. PC recebe todas
+   * (fluxo de hoje, inalterado). Sem transmissao local nunca chama.
+   */
+  private wantsCopy(peerId: string): boolean {
+    const transmission = this.local
+    if (!transmission) return false
+    if (!this.isMobileReceiver(peerId)) return true
+    // A18: celular cortado so volta pela regra de volta (RF-A47).
+    if (this.mobileCut.has(peerId)) return false
+    return this.session.getState().watching[peerId] === transmission.txId
+  }
+
+  /** A18: transmissao nova (ou fim/saida) zera a escada do celular. */
+  private resetMobileLadder(): void {
+    this.mobileLevel = 0
+    this.mobileCut.clear()
+    this.nonCpuStreak = 0
+  }
+
+  /**
+   * RF-A47: celular cortado pediu de novo (watch ou pull). Volta so se as
+   * ultimas `MOBILE_RECALL_CLEAR_SAMPLES` amostras nao tiveram cpu; senao o
+   * corte e reafirmado. Devolve `true` quando a volta foi liberada.
+   */
+  private allowCutReturn(peerId: string): boolean {
+    const transmission = this.local
+    if (!transmission) return false
+    if (this.nonCpuStreak >= MOBILE_RECALL_CLEAR_SAMPLES) {
+      this.mobileCut.delete(peerId)
+      // Volta no menor degrau e nao sobe mais nesta transmissao.
+      this.mobileLevel = MOBILE_COPY_LEVELS.length - 1
+      return true
+    }
+    this.sendMediaCut(peerId)
+    return false
+  }
+
+  private sendMediaCut(peerId: string): void {
+    const transmission = this.local
+    if (!transmission) return
+    this.session.sendTo(peerId, {
+      type: 'MEDIA_CUT',
+      payload: { txId: transmission.txId, reason: 'sender_cpu' }
+    })
+  }
+
   // --- escolha de codec ----------------------------------------------------
 
   /**
@@ -360,6 +438,8 @@ export class MediaManager implements MediaHooks {
     const lists: VideoCodecId[][] = []
     for (const member of state.members) {
       if (member.peerId === state.selfPeerId) continue
+      // D7/RF-A27: celular fica FORA da escolha da sala (copia propria).
+      if (isMobileMember(member)) continue
       const announced = state.decodeCapabilities[member.peerId]
       if (announced) {
         lists.push([...announced])
@@ -369,6 +449,18 @@ export class MediaManager implements MediaHooks {
       if (now - firstSeenAt >= CODEC_MEMBER_GRACE_MS) lists.push(['VP8'])
     }
     return lists
+  }
+
+  /**
+   * D7: codec da copia de UM receptor. Celular: o melhor que esta maquina
+   * codifica e que ELE decodifica (sem anuncio, VP8). PC: o da sala.
+   */
+  private codecForReceiver(peerId: string): VideoCodecId {
+    const transmission = this.local
+    if (!this.isMobileReceiver(peerId)) return transmission?.videoCodec ?? 'VP8'
+    if (isForceVp8()) return 'VP8'
+    const decodes = this.session.getState().decodeCapabilities[peerId] ?? ['VP8']
+    return pickRoomCodec(getEncodeCandidates(), [decodes])
   }
 
   /** Melhor codec que esta maquina codifica e que TODA a sala decodifica. */
@@ -392,14 +484,25 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
 
-    // As chaves sao copiadas ANTES de iterar: `callPeer` mexe no mapa.
-    for (const peerId of [...this.outgoingCalls.keys()]) this.callPeer(peerId)
+    // As chaves sao copiadas ANTES de iterar: `callPeer` mexe no mapa. So quem
+    // AINDA esta no roster e rechamado (C1b); chave de quem saiu e fechada.
+    const roster = new Set(this.session.otherMemberPeerIds())
+    for (const peerId of [...this.outgoingCalls.keys()]) {
+      if (!roster.has(peerId)) this.closeOutgoing(peerId)
+      // D7: a copia do celular esta no codec DELE e nao e refeita.
+      else if (!this.isMobileReceiver(peerId)) this.callPeer(peerId)
+    }
 
     // Reanuncio SILENCIOSO: sem ele o espectador ficaria preso no codec
     // ABANDONADO e uma chamada reversa dele ofertaria justamente o codec que
     // este lado acabou de largar. O reducer do outro lado trata TX_START de
     // transmissao conhecida como atualizacao, sem som e sem toast.
     for (const peerId of this.session.otherMemberPeerIds()) {
+      // D7: celular recebe o codec CONGELADO da copia dele.
+      if (this.isMobileReceiver(peerId)) {
+        this.sendTxStartTo(peerId)
+        continue
+      }
       this.session.sendTo(peerId, {
         type: 'TX_START',
         payload: {
@@ -446,6 +549,36 @@ export class MediaManager implements MediaHooks {
     this.applyCodecChange(next, 'diagnostico')
   }
 
+  /**
+   * Diagnostico (E2E 13.4, AC-A19): com `on`, toda amostra de saida conta como
+   * `qualityLimitationReason === 'cpu'`, pelo MESMO caminho da escada do
+   * celular e do rebaixamento dos PCs. So o motivo e forcado: os ticks, o
+   * aquecimento e a contagem continuam os reais.
+   */
+  debugSimulateCpuLimited(on: boolean): void {
+    this.debugCpuLimited = on
+    console.info(`[codec] diagnostico: cpu limitada simulada ${on ? 'ligada' : 'desligada'}`)
+  }
+
+  /**
+   * Diagnostico (E2E do celular, 13.4): txIds com chamada de midia de ENTRADA
+   * aberta, atendida ou puxada. Leitura pura.
+   */
+  debugIncomingMedia(): { calls: string[]; pulls: string[] } {
+    return { calls: [...this.incomingCalls.keys()], pulls: [...this.pullCalls.keys()] }
+  }
+
+  /**
+   * Diagnostico (E2E do celular, 13.4): marca a falha de midia de `txId` como o
+   * prazo do watchdog faria, SEM a chamada reversa (o aviso precisa ficar na
+   * tela para ser verificado). Mesmo caminho de notificacao da falha real.
+   */
+  debugForceMediaFailure(txId: string): void {
+    if (this.mediaFailures.has(txId)) return
+    this.mediaFailures.add(txId)
+    this.notifyMediaFailures()
+  }
+
   // --- transmissao local ---------------------------------------------------
 
   /** RF-16/RF-17/RF-18: inicia a unica transmissao local permitida. */
@@ -456,6 +589,7 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
 
     const preset = PRESETS[options.presetId]
     // A sonda de codificacao depende do preset escolhido e e aguardada: quem
@@ -572,9 +706,11 @@ export class MediaManager implements MediaHooks {
       videoCodec: transmission.videoCodec,
       pointers: false
     })
+    // D7: o broadcast acima leva o codec da SALA; celular recebe o dele.
+    this.resendMobileTxStarts()
 
     for (const peerId of this.session.otherMemberPeerIds()) {
-      this.callPeer(peerId)
+      if (this.wantsCopy(peerId)) this.callPeer(peerId)
     }
 
     // O `await` e obrigatorio: quem chama le `transmission.pointers` DEPOIS do
@@ -600,11 +736,9 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
 
-    for (const outgoing of this.outgoingCalls.values()) {
-      outgoing.disposeIce()
-      outgoing.call.close()
-    }
+    for (const outgoing of this.outgoingCalls.values()) this.disposeOutgoing(outgoing)
     this.outgoingCalls.clear()
     transmission.stream.getTracks().forEach((track) => track.stop())
     transmission.stopAudioExclusion?.()
@@ -681,6 +815,8 @@ export class MediaManager implements MediaHooks {
 
     transmission.pointers = on
     this.session.setTransmissionPointers(on)
+    // O reanuncio de ponteiros e broadcast com o codec da sala (D7).
+    this.resendMobileTxStarts()
     cursorHub.setOverlayContext({ txId: transmission.txId, enabled: on })
     console.info(
       `[pointer] ponteiros ${on ? 'ligados' : 'desligados'} na transmissao ${transmission.txId}`
@@ -703,17 +839,28 @@ export class MediaManager implements MediaHooks {
   private callPeer(peerId: string): void {
     const transmission = this.local
     if (!transmission) return
+    const mobile = this.isMobileReceiver(peerId)
+    // Calculado UMA vez: e o codec da copia nova (celular) ou o da sala (PC).
+    const codec = mobile ? this.codecForReceiver(peerId) : transmission.videoCodec
     this.closeOutgoing(peerId)
+    // D7: o TX_START do celular sai ANTES do call, com o codec desta copia.
+    if (mobile) this.sendTxStartTo(peerId, codec)
     try {
       const call = this.session.callPeer(
         peerId,
         transmission.stream,
         { txId: transmission.txId },
-        this.codecTransform(transmission.videoCodec)
+        this.codecTransform(codec)
       )
       this.outgoingCalls.set(peerId, {
         call,
-        disposeIce: observePeerJsIce(call, `media-out:${shortPeerId(peerId)}`)
+        disposeIce: observePeerJsIce(call, `media-out:${shortPeerId(peerId)}`),
+        answerTimer: setTimeout(
+          () => this.expireUnanswered(peerId, call),
+          OUTGOING_ANSWER_TIMEOUT_MS
+        ),
+        codec,
+        mobileLevel: mobile ? this.mobileLevel : null
       })
       call.on('close', () => {
         if (this.outgoingCalls.get(peerId)?.call === call) this.closeOutgoing(peerId)
@@ -721,10 +868,34 @@ export class MediaManager implements MediaHooks {
       call.on('error', (error) => {
         console.warn(`[media] erro na chamada para ${peerId}:`, error)
       })
-      this.applySenderParameters(call, transmission.presetId)
+      this.applySenderParameters(call, transmission.presetId, mobile ? this.mobileLevel : null)
     } catch (error) {
       console.warn(`[media] nao foi possivel chamar ${peerId}:`, error)
     }
+  }
+
+  /**
+   * Prazo de atendimento vencido (C1). Fecha SO se a chamada ainda for a deste
+   * par (uma substituida por pull ou rechamada nunca e tocada, RF-B14) e se ela
+   * de fato nao foi respondida: oferta local sem descricao remota.
+   */
+  private expireUnanswered(peerId: string, call: MediaConnection): void {
+    const outgoing = this.outgoingCalls.get(peerId)
+    if (outgoing?.call !== call) return
+    outgoing.answerTimer = null
+    if (call?.peerConnection?.signalingState !== 'have-local-offer') return
+    console.warn(
+      `[media] chamada para ${shortPeerId(peerId)} sem resposta em ${OUTGOING_ANSWER_TIMEOUT_MS}ms; fechada`
+    )
+    this.closeOutgoing(peerId)
+  }
+
+  /** Solta o canal de saida (prazo, diagnostico e a chamada em si). */
+  private disposeOutgoing(outgoing: OutgoingCall): void {
+    if (outgoing.answerTimer !== null) clearTimeout(outgoing.answerTimer)
+    outgoing.answerTimer = null
+    outgoing.disposeIce()
+    outgoing.call.close()
   }
 
   /** Encerra a chamada de saida de um par e o diagnostico dela. */
@@ -733,54 +904,100 @@ export class MediaManager implements MediaHooks {
     this.codecLogState.delete(peerId)
     if (!outgoing) return
     this.outgoingCalls.delete(peerId)
-    outgoing.disposeIce()
-    outgoing.call.close()
+    this.disposeOutgoing(outgoing)
   }
 
   /**
    * RF-24: parametros IDENTICOS em todos os senders. Os transceivers so existem
    * depois que a oferta e criada, entao a aplicacao e retentada por alguns ticks.
    */
-  private applySenderParameters(call: MediaConnection, presetId: PresetId): void {
-    const preset = PRESETS[presetId]
+  private applySenderParameters(
+    call: MediaConnection,
+    presetId: PresetId,
+    level: number | null = null
+  ): void {
     let attempts = 0
 
     const apply = (): void => {
       attempts += 1
-      const connection = call.peerConnection
-      const senders = connection ? connection.getSenders() : []
-      const videoSender = senders.find((sender) => sender.track?.kind === 'video')
-
-      if (!videoSender) {
-        if (attempts < 20) setTimeout(apply, 250)
-        return
-      }
-
-      const parameters = videoSender.getParameters()
-      if (!parameters.encodings || parameters.encodings.length === 0) {
-        parameters.encodings = [{}]
-      }
-      for (const encoding of parameters.encodings) {
-        encoding.maxBitrate = preset.maxBitrate
-        encoding.maxFramerate = preset.frameRate
-      }
-      // Quem entra depois (membro novo, redial de rebaixamento) herda o modo
-      // nitidez corrente sem que ninguem precise reaplicar nada.
-      parameters.degradationPreference = this.sharpness ? 'maintain-resolution' : 'maintain-framerate'
-      videoSender.setParameters(parameters).catch((error: unknown) => {
-        console.warn('[media] falha ao aplicar parametros do sender:', error)
-      })
+      if (this.writeSenderParameters(call, presetId, level)) return
+      if (attempts < 20) setTimeout(apply, 250)
     }
 
     setTimeout(apply, 250)
+  }
+
+  /**
+   * Escreve os parametros no sender de video; `false` se ele ainda nao existe.
+   * `level` (A18, so copia de celular): degrau de `MOBILE_COPY_LEVELS`.
+   */
+  private writeSenderParameters(
+    call: MediaConnection,
+    presetId: PresetId,
+    level: number | null
+  ): boolean {
+    const preset = PRESETS[presetId]
+    const connection = call.peerConnection
+    const senders = connection ? connection.getSenders() : []
+    const videoSender = senders.find((sender) => sender.track?.kind === 'video')
+    if (!videoSender) return false
+
+    const parameters = videoSender.getParameters()
+    if (!parameters.encodings || parameters.encodings.length === 0) {
+      parameters.encodings = [{}]
+    }
+    const step = level === null ? null : MOBILE_COPY_LEVELS[level]
+    for (const encoding of parameters.encodings) {
+      encoding.maxBitrate = preset.maxBitrate
+      encoding.maxFramerate = preset.frameRate
+      if (step) {
+        encoding.scaleResolutionDownBy = step.scaleResolutionDownBy
+        encoding.maxFramerate = Math.min(preset.frameRate, step.maxFramerateCap)
+        encoding.maxBitrate = Math.min(preset.maxBitrate, step.maxBitrateCap)
+      }
+    }
+    // Quem entra depois (membro novo, redial de rebaixamento) herda o modo
+    // nitidez corrente sem que ninguem precise reaplicar nada.
+    parameters.degradationPreference = this.sharpness ? 'maintain-resolution' : 'maintain-framerate'
+    videoSender.setParameters(parameters).catch((error: unknown) => {
+      console.warn('[media] falha ao aplicar parametros do sender:', error)
+    })
+    return true
+  }
+
+  /** A18: reaplica o degrau em todas as copias mobile ativas (sem renegociar). */
+  private applyMobileLevel(level: number): void {
+    const transmission = this.local
+    if (!transmission) return
+    for (const outgoing of this.outgoingCalls.values()) {
+      if (outgoing.mobileLevel === null) continue
+      outgoing.mobileLevel = level
+      if (!this.writeSenderParameters(outgoing.call, transmission.presetId, level)) {
+        this.applySenderParameters(outgoing.call, transmission.presetId, level)
+      }
+    }
   }
 
   // --- ganchos da sessao (MediaHooks) --------------------------------------
 
   /** Membro novo com transmissao local ativa: re-`call` + TX_START direto. */
   onMemberJoined(peerId: string): void {
+    if (!this.local) return
+    this.sendTxStartTo(peerId)
+    if (this.wantsCopy(peerId)) this.callPeer(peerId)
+  }
+
+  /**
+   * TX_START da transmissao local so para `peerId` (estado ATUAL, sem broadcast).
+   * D7: celular recebe o codec da copia dele (`codec` explicito, senao o
+   * CONGELADO da copia existente, senao o calculado); PC, o da sala.
+   */
+  private sendTxStartTo(peerId: string, codec?: VideoCodecId): void {
     const transmission = this.local
     if (!transmission) return
+    const videoCodec = this.isMobileReceiver(peerId)
+      ? (codec ?? this.outgoingCalls.get(peerId)?.codec ?? this.codecForReceiver(peerId))
+      : transmission.videoCodec
     // Reenvia o TX_START pelo mesh para garantir o metadata no espectador tardio.
     this.session.sendTo(peerId, {
       type: 'TX_START',
@@ -791,18 +1008,76 @@ export class MediaManager implements MediaHooks {
         sourceKind: transmission.sourceKind,
         sourceLabel: transmission.sourceLabel,
         startedAt: Date.now(),
-        videoCodec: transmission.videoCodec,
+        videoCodec,
         // Sem este repasse, quem entra com os ponteiros JA ligados nunca saberia.
         pointers: transmission.pointers
       }
     })
-    this.callPeer(peerId)
   }
 
-  /** Par voltou de reconexao: refaz a chamada de midia. */
+  /** D7: TX_START por destinatario para cada celular do roster. */
+  private resendMobileTxStarts(): void {
+    if (!this.local) return
+    for (const peerId of this.session.otherMemberPeerIds()) {
+      if (this.isMobileReceiver(peerId)) this.sendTxStartTo(peerId)
+    }
+  }
+
+  /** Par voltou de reconexao: refaz a chamada de midia (so membro do roster, C1b). */
   onPeerRecovered(peerId: string): void {
     if (!this.local) return
-    this.callPeer(peerId)
+    if (!this.session.otherMemberPeerIds().includes(peerId)) return
+    // D20: cobre a perda fora da corrida (queda logica + redial, desempate
+    // divergente, `send` a par sem entrada no mesh): TX_START atual ao par.
+    this.sendTxStartTo(peerId)
+    if (this.wantsCopy(peerId)) this.callPeer(peerId)
+  }
+
+  /**
+   * D8: um celular passou a assistir outra coisa. Assistindo a local e sem
+   * copia -> chama; deixou de assistir a local e com copia -> fecha a copia
+   * (re-assinatura nunca deixa a chamada antiga pendurada).
+   */
+  onWatchingChanged(peerId: string, txId: string | null): void {
+    const transmission = this.local
+    if (!transmission || !this.isMobileReceiver(peerId)) return
+    const hasCall = this.outgoingCalls.has(peerId)
+    if (txId === transmission.txId) {
+      if (hasCall) return
+      if (this.mobileCut.has(peerId) && !this.allowCutReturn(peerId)) return
+      this.callPeer(peerId)
+      return
+    }
+    if (hasCall) this.closeOutgoing(peerId)
+  }
+
+  /**
+   * D8 lado celular: o commit do `watch` (fora do debounce de 300 ms) solta a
+   * entrada da transmissao que deixou de ser assistida.
+   */
+  onSelfWatchCommitted(previous: string | null, next: string | null): void {
+    if (!this.isMobile || previous === next) return
+    if (previous !== null) this.releaseRemote(previous)
+  }
+
+  /**
+   * Membro saiu do roster (C1): fecha a chamada de saida para ele, descarta as
+   * chamadas recebidas dele que esperavam TX_START e o estado guardado por par.
+   */
+  onMemberLeft(peerId: string): void {
+    this.closeOutgoing(peerId)
+    for (let index = this.pendingCalls.length - 1; index >= 0; index -= 1) {
+      const pending = this.pendingCalls[index]
+      if (!pending || pending.call.peer !== peerId) continue
+      this.pendingCalls.splice(index, 1)
+      pending.call.close()
+    }
+    if (this.pendingCalls.length === 0 && this.pendingTimer !== null) {
+      clearInterval(this.pendingTimer)
+      this.pendingTimer = null
+    }
+    this.memberFirstSeenAt.delete(peerId)
+    this.codecLogState.delete(peerId)
   }
 
   /** Matriz 5c: so atende chamada de peer do roster com txId conhecido. */
@@ -825,6 +1100,18 @@ export class MediaManager implements MediaHooks {
     // saiu daqui nunca chegou nele.
     if (metadata?.pull === true) {
       this.answerPull(call, txId)
+      return
+    }
+
+    // D8: celular nunca transmite; chamada de midia (nao pull) vinda dele e
+    // recusada em qualquer plataforma.
+    if (isMobileMember(findMember(state, call.peer))) {
+      call.close()
+      return
+    }
+    // D8 lado celular: so atende a transmissao que esta assistindo.
+    if (this.isMobile && txId !== state.selfWatchingTxId) {
+      call.close()
       return
     }
 
@@ -951,12 +1238,39 @@ export class MediaManager implements MediaHooks {
       dummy.release()
       return
     }
+    // S7: com o member peer `disconnected` o PeerJS devolve `undefined` em vez
+    // de lancar; sem esta checagem o canvas e o AudioContext mudos ficariam vivos.
+    if (!call) {
+      console.warn(`[media] nao foi possivel puxar a transmissao ${txId}: sinalizacao fora`)
+      stopTracks(dummy.stream)
+      dummy.release()
+      return
+    }
 
     console.info(`[media] a chamada de ${txPeerId} nao chegou; puxando ${txId} na outra direcao`)
     this.closePull(txId)
     this.detachIncoming(txId)
-    this.pullCalls.set(txId, { call, stream: dummy.stream, release: dummy.release })
+    const pull: PullCall = {
+      call,
+      stream: dummy.stream,
+      release: dummy.release,
+      answerTimer: null
+    }
+    this.pullCalls.set(txId, pull)
     this.bindIncoming(call, txId, `media-pull-out:${shortPeerId(txPeerId)}`)
+    // Reversa sem resposta (recusada ou perdida) depois do prazo: solta a
+    // chamada e a stream ficticia. A falha continua marcada (overlay visivel) e
+    // `pullAttempts` continua marcado (sem laco de novas tentativas).
+    pull.answerTimer = setTimeout(() => {
+      pull.answerTimer = null
+      if (this.pullCalls.get(txId)?.call !== call) return
+      if (call.peerConnection?.signalingState !== 'have-local-offer') return
+      console.warn(`[media] pull de ${txId} sem resposta; fechado`)
+      // `detachIncoming` ANTES: assim o `close` da reversa nao passa pelo
+      // handler de `bindIncoming`, que limparia a falha e liberaria um novo pull.
+      this.detachIncoming(txId)
+      this.closePull(txId)
+    }, PULL_ANSWER_TIMEOUT_MS)
   }
 
   /**
@@ -972,12 +1286,23 @@ export class MediaManager implements MediaHooks {
     }
 
     const peerId = call.peer
+    // A18/RF-A47: celular cortado puxando de volta passa pela regra de volta.
+    if (this.mobileCut.has(peerId) && !this.allowCutReturn(peerId)) {
+      call.close()
+      return
+    }
     console.info(`[media] ${peerId} puxou a transmissao ${txId}; respondendo pela outra direcao`)
+    const codec = this.codecForReceiver(peerId)
+    const mobileLevel = this.isMobileReceiver(peerId) ? this.mobileLevel : null
     // A chamada antiga para este par morreu: a nova toma o lugar dela.
     this.closeOutgoing(peerId)
     this.outgoingCalls.set(peerId, {
       call,
-      disposeIce: observePeerJsIce(call, `media-pull-in:${shortPeerId(peerId)}`)
+      disposeIce: observePeerJsIce(call, `media-pull-in:${shortPeerId(peerId)}`),
+      // Atendida aqui mesmo: sem prazo de atendimento.
+      answerTimer: null,
+      codec,
+      mobileLevel
     })
     // A oferta da reversa tem m-line de video E de audio: vai a transmissao
     // inteira. Sem audio na captura (hasAudio false) o m-line de audio fica
@@ -986,7 +1311,7 @@ export class MediaManager implements MediaHooks {
     // transmissor ENVIA (isso quem dita e a oferta do outro lado), mas ajuda se
     // o outro lado nao for Chromium.
     call.answer(transmission.stream, {
-      sdpTransform: this.codecTransform(transmission.videoCodec)
+      sdpTransform: this.codecTransform(codec)
     })
     call.on('close', () => {
       if (this.outgoingCalls.get(peerId)?.call === call) this.closeOutgoing(peerId)
@@ -994,7 +1319,7 @@ export class MediaManager implements MediaHooks {
     call.on('error', (error) => {
       console.warn(`[media] erro na chamada puxada por ${peerId}:`, error)
     })
-    this.applySenderParameters(call, transmission.presetId)
+    this.applySenderParameters(call, transmission.presetId, mobileLevel)
   }
 
   /** Encerra a chamada reversa de um txId e solta a stream ficticia dela. */
@@ -1002,6 +1327,8 @@ export class MediaManager implements MediaHooks {
     const pull = this.pullCalls.get(txId)
     if (!pull) return
     this.pullCalls.delete(txId)
+    if (pull.answerTimer !== null) clearTimeout(pull.answerTimer)
+    pull.answerTimer = null
     stopTracks(pull.stream)
     pull.release()
     pull.call.close()
@@ -1174,17 +1501,45 @@ export class MediaManager implements MediaHooks {
     // (a troca zerou os contadores do watcher de cpu).
     if (this.reviewRoomCodec(now)) return
 
-    // Aquecimento: o arranque do encoder produz 'cpu' transitorio.
-    if (this.samplesSinceCodecChange <= CODEC_CPU_WARMUP_SAMPLES) return
-
-    let cpuLimited = false
+    let cpuLimited = this.debugCpuLimited
     for (const entry of stats.values()) {
       if (entry.qualityLimitationReason === 'cpu') cpuLimited = true
     }
+    // RF-A47: contado ANTES do aquecimento, para a volta do celular cortado
+    // enxergar as amostras logo depois do corte (que reinicia o aquecimento).
+    this.nonCpuStreak = cpuLimited ? 0 : this.nonCpuStreak + 1
+
+    // Aquecimento: o arranque do encoder produz 'cpu' transitorio.
+    if (this.samplesSinceCodecChange <= CODEC_CPU_WARMUP_SAMPLES) return
+
     // Uma amostra que NAO e de cpu zera a contagem: esse e o anti-flapping.
     this.cpuStreak = cpuLimited ? this.cpuStreak + 1 : 0
 
     if (this.cpuStreak < CODEC_CPU_PERSISTENT_SAMPLES) return
+
+    // A18: com copia de celular ativa, o celular paga primeiro (degrau 1, 2,
+    // corte); so sem copia mobile segue o rebaixamento dos PCs (RF-A46).
+    const mobilePeers = [...this.outgoingCalls.entries()]
+      .filter(([, outgoing]) => outgoing.mobileLevel !== null)
+      .map(([peerId]) => peerId)
+    if (mobilePeers.length > 0) {
+      if (this.mobileLevel < MOBILE_COPY_LEVELS.length - 1) {
+        this.mobileLevel += 1
+        console.info(`[codec] cpu apertada: copia do celular nivel ${this.mobileLevel}`)
+        this.applyMobileLevel(this.mobileLevel)
+      } else {
+        console.info('[codec] cpu apertada: celular cortado')
+        for (const peerId of mobilePeers) {
+          this.closeOutgoing(peerId)
+          this.mobileCut.add(peerId)
+          this.sendMediaCut(peerId)
+        }
+      }
+      this.cpuStreak = 0
+      this.samplesSinceCodecChange = 0
+      return
+    }
+
     if (this.downgrades >= CODEC_MAX_DOWNGRADES) return
 
     const next = nextLowerCodec(
@@ -1199,6 +1554,14 @@ export class MediaManager implements MediaHooks {
 
   /** Remove uma transmissao remota que saiu do roster/parou. */
   dropRemote(txId: string): void {
+    this.releaseRemote(txId)
+  }
+
+  /**
+   * Solta a entrada de um txId (chamada, vigia, reversa e stream) SEM mexer na
+   * transmissao do estado. NUNCA chamado pela UI (D8: so pelo commit do watch).
+   */
+  releaseRemote(txId: string): void {
     this.stopIncomingWatch(txId)
     this.clearMediaFailure(txId)
     this.closePull(txId)
@@ -1222,10 +1585,7 @@ export class MediaManager implements MediaHooks {
     }
     for (const call of this.incomingCalls.values()) call.close()
     this.incomingCalls.clear()
-    for (const outgoing of this.outgoingCalls.values()) {
-      outgoing.disposeIce()
-      outgoing.call.close()
-    }
+    for (const outgoing of this.outgoingCalls.values()) this.disposeOutgoing(outgoing)
     this.outgoingCalls.clear()
     this.remoteStreams.clear()
     // Saida da sala: o mapa de "visto pela primeira vez" so morre AQUI. Limpar
@@ -1237,6 +1597,7 @@ export class MediaManager implements MediaHooks {
     this.cpuStreak = 0
     this.samplesSinceCodecChange = 0
     this.downgrades = 0
+    this.resetMobileLadder()
     if (this.local) {
       this.local.stream.getTracks().forEach((track) => track.stop())
       this.local.stopAudioExclusion?.()
@@ -1271,6 +1632,7 @@ if (typeof window !== 'undefined') {
     sharpness: (on: boolean) => mediaManager.setSharpnessMode(on),
     downgrade: () => mediaManager.debugDowngradeCodec(),
     cursors: () => cursorHub.debugSnapshot(),
-    pointers: (on: boolean) => mediaManager.setPointersMode(on)
+    pointers: (on: boolean) => mediaManager.setPointersMode(on),
+    simulateCpuLimited: (on: boolean) => mediaManager.debugSimulateCpuLimited(on)
   }
 }

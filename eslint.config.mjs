@@ -13,7 +13,9 @@ export default tseslint.config(
       'release/**',
       'build/**',
       'coverage/**',
-      'native/**/build/**'
+      'native/**/build/**',
+      // Projeto Android gerado pelo Capacitor (inclui a copia do bundle movel).
+      'android/**'
     ]
   },
   js.configs.recommended,
@@ -34,6 +36,11 @@ export default tseslint.config(
     files: ['native/**/*.js'],
     languageOptions: { sourceType: 'commonjs', globals: globals.node },
     rules: { '@typescript-eslint/no-require-imports': 'off' }
+  },
+  {
+    // Portao do WebView do celular: script classico ES5 no navegador.
+    files: ['src/renderer/mobile-public/**/*.js'],
+    languageOptions: { sourceType: 'script', ecmaVersion: 5, globals: globals.browser }
   },
   {
     files: ['src/renderer/**/*.{ts,tsx}'],

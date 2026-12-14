@@ -1,9 +1,10 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { app, shell, powerMonitor, BrowserWindow } from 'electron'
+import { app, shell, powerMonitor, BrowserWindow, ipcMain } from 'electron'
 import { IPC } from '@shared/ipc'
 import { registerAudioExclusionWindow, stopAudioExclusion } from './audio-exclusion'
 import { registerDisplayMediaHandler } from './capture'
+import { attachCloseHandshake } from './close-handshake'
 import { attachRendererLogging, logToFile, startFileLogger } from './file-logger'
 import { registerIpcHandlers } from './ipc-handlers'
 import { registerPointerOverlay } from './pointer-overlay'
@@ -75,6 +76,10 @@ function createWindow(): BrowserWindow {
   attachRendererLogging(window.webContents)
 
   window.on('ready-to-show', () => window.show())
+
+  // Fechar a janela sai da sala antes (os outros veem a saida na hora, nao so
+  // depois do heartbeat); a guarda fecha mesmo se o renderer nao responder.
+  attachCloseHandshake(window, ipcMain, (message) => logToFile('info', message))
 
   // Links externos nunca navegam dentro do app; nenhuma janela nova e criada
   // pelo renderer (a janela flutuante do video usa o PiP nativo do Chromium).

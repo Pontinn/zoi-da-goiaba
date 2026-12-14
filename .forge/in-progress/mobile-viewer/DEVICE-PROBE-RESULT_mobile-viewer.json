@@ -1,0 +1,98 @@
+{
+  "sonda": "zoi-mobile-probe",
+  "versaoApp": "0.5.2",
+  "data": "2026-12-13T22:36:15.217Z",
+  "userAgent": "Mozilla/5.0 (Linux; Android 14; SM-A235M Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/158.0.8127.92 Mobile Safari/537.36",
+  "tela": {
+    "largura": 856,
+    "altura": 384,
+    "dpr": 2.8125
+  },
+  "itens": {
+    "P1": {
+      "status": "ok",
+      "detalhe": "play() resolveu e o video seguiu tocando com som",
+      "dados": null
+    },
+    "P2": {
+      "status": "ok",
+      "detalhe": "play() resolveu e o video seguiu tocando com som",
+      "dados": null
+    },
+    "P3": {
+      "status": "ok",
+      "detalhe": "sem gesto: running; apos resume(): running",
+      "dados": {
+        "semGesto": "running",
+        "aposResume": "running"
+      }
+    },
+    "P4": {
+      "status": "ok",
+      "detalhe": "track de video live",
+      "dados": null
+    },
+    "P5": {
+      "status": "ok",
+      "detalhe": "request(\"screen\") resolveu",
+      "dados": null
+    },
+    "P6": {
+      "status": "falhou",
+      "detalhe": "supported+smooth+powerEfficient: VP9, H264",
+      "dados": {
+        "VP8": {
+          "contentType": "video/VP8",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": false
+        },
+        "VP9": {
+          "contentType": "video/VP9;profile-id=0",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": true
+        },
+        "H264": {
+          "contentType": "video/H264;level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": true
+        },
+        "AV1": {
+          "contentType": "video/AV1;level-idx=5;profile=0;tier=0",
+          "supported": true,
+          "smooth": true,
+          "powerEfficient": false
+        }
+      }
+    },
+    "P7": {
+      "status": "ok",
+      "detalhe": "Chrome/158 (minimo 120)",
+      "dados": {
+        "major": 158,
+        "userAgent": "Mozilla/5.0 (Linux; Android 14; SM-A235M Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/158.0.8127.92 Mobile Safari/537.36"
+      }
+    },
+    "P8": {
+      "status": "ok",
+      "detalhe": "esquerda 24px, direita 48px, topo 25px, baixo 0px",
+      "dados": {
+        "left": 24,
+        "right": 48,
+        "top": 25,
+        "bottom": 0
+      }
+    },
+    "P9": {
+      "status": "ok",
+      "detalhe": "timers seguiram com a tela bloqueada (maior intervalo 1001 ms)",
+      "dados": {
+        "maxGapMs": 1001,
+        "frozen": false,
+        "ticks": 19
+      }
+    }
+  }
+}

@@ -1,6 +1,7 @@
 // Tela 4 do UISPEC (Sala): barra de transmissao, sidebar de participantes com
 // badges, grade de miniaturas ao vivo, fluxo de transmitir e moderacao do dono.
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { CLIENT_KIND_MOBILE } from '@shared/config'
 import { colorOfSlot, resolvePersonSlots, type PersonColor } from '@shared/person-colors'
 import { PRESETS } from '@shared/presets'
 import { isOwner as computeIsOwner, nicknameOf, viewersOf } from '../../core/room-state'
@@ -333,6 +334,7 @@ export function RoomScreen(): JSX.Element {
                 quality={room.quality[member.peerId]}
                 qualityTick={qualityTick}
                 linkStatus={room.peerLinks[member.peerId]?.status}
+                onPhone={member.clientKind === CLIENT_KIND_MOBILE}
                 onKick={onKick}
                 onBan={onBan}
               />

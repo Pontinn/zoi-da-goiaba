@@ -208,3 +208,57 @@ describe('codec-capabilities', () => {
     expect(snapshot['encodeProbedPresets']).toEqual([])
   })
 })
+
+// D22 P6, vetor REAL medido no aparelho (Samsung SM-A235M, WebView 158):
+// todos `supported` e `smooth`; `powerEfficient` so VP9 e H264.
+const DEVICE_PROBE_P6: Record<
+  string,
+  { supported: boolean; smooth: boolean; powerEfficient: boolean }
+> = {
+  VP8: { supported: true, smooth: true, powerEfficient: false },
+  VP9: { supported: true, smooth: true, powerEfficient: true },
+  H264: { supported: true, smooth: true, powerEfficient: true },
+  AV1: { supported: true, smooth: true, powerEfficient: false }
+}
+
+function realDeviceDecode(contentType: string): {
+  supported: boolean
+  smooth: boolean
+  powerEfficient: boolean
+} {
+  const codec = Object.keys(DEVICE_PROBE_P6).find((name) => contentType.includes(name)) ?? 'VP8'
+  return DEVICE_PROBE_P6[codec] as { supported: boolean; smooth: boolean; powerEfficient: boolean }
+}
+
+describe('codec-capabilities / celular exige powerEfficient (D22, Feature 8.2)', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.doUnmock('@renderer/platform')
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('IS_MOBILE verdadeiro + vetor real: anuncia [VP9, H264, VP8], sem AV1', async () => {
+    stubPlatform({ decode: realDeviceDecode })
+    vi.resetModules()
+    vi.doMock('@renderer/platform', () => ({ IS_MOBILE: true }))
+    const module: CodecCapabilities = await import('@renderer/services/codec-capabilities')
+
+    await module.ensureDecodeProbe()
+
+    expect(module.getLocalDecodeCodecs()).toEqual(['VP9', 'H264', 'VP8'])
+  })
+
+  it('no PC (IS_MOBILE falso) o mesmo vetor continua aprovando por supported+smooth', async () => {
+    stubPlatform({ decode: realDeviceDecode })
+    const module = await freshModule()
+
+    await module.ensureDecodeProbe()
+
+    expect(module.getLocalDecodeCodecs()).toEqual(['AV1', 'VP9', 'H264', 'VP8'])
+  })
+})

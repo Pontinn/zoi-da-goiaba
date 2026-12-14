@@ -7,7 +7,7 @@ import {
   normalizeDecodeAnnouncement,
   type VideoCodecId
 } from '@shared/codecs'
-import { HELLO_QUARANTINE_MS } from '@shared/config'
+import { CLIENT_KIND_MOBILE, HELLO_QUARANTINE_MS } from '@shared/config'
 import type { SoundId } from '@shared/sounds'
 import {
   type BanEntry,
@@ -101,6 +101,17 @@ export interface RoomState {
   pendingHellos: PendingHello[]
   /** peerIds cujo som "entrou" ja tocou (evita tocar duas vezes por par). */
   announcedPeers: string[]
+  /**
+   * txId -> motivo do MEDIA_CUT recebido do transmissor (so celular usa; o PC
+   * grava e a UI ignora). Limpo por LOCAL_WATCHING daquele txId e por TX_STOP.
+   */
+  mediaCuts: Record<string, string>
+  /**
+   * Feature 7.4: peerId -> `clientKind` do ultimo QUALITY_UPDATE recebido dele.
+   * string = cliente novo; `null` = recebi QUALITY_UPDATE SEM o campo
+   * (evidencia POSITIVA de cliente antigo); sem chave = desconhecido.
+   */
+  clientKinds: Record<string, string | null>
 }
 
 export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomState {
@@ -121,7 +132,9 @@ export function createInitialState(selfPeerId = '', selfInstallId = ''): RoomSta
     decodeCapabilities: {},
     peerLinks: {},
     pendingHellos: [],
-    announcedPeers: []
+    announcedPeers: [],
+    mediaCuts: {},
+    clientKinds: {}
   }
 }
 
@@ -137,7 +150,13 @@ export type Effect =
   | { kind: 'send'; to: string; message: ProtocolMessage }
   | { kind: 'broadcast'; message: ProtocolMessage }
   | { kind: 'closeConnection'; peerId: string }
-  | { kind: 'log'; level: 'info' | 'warn'; text: string }
+  | {
+      kind: 'log'
+      level: 'info' | 'warn'
+      text: string
+      /** Chave do contador de descarte (LESSONS: nenhum descarte sem contador). */
+      counter?: string
+    }
   /** O cliente virou dono: registrar o door peer e passar a emitir ROSTER_UPDATE. */
   | { kind: 'assumeOwnership'; rebroadcast: boolean }
   /** Dono saindo: liberar o id do door ANTES de anunciar a transferencia (R5). */
@@ -164,6 +183,8 @@ export interface RoomCreatedEvent {
   selfPeerId: string
   selfInstallId: string
   nickname: string
+  /** Tipo de cliente do proprio dono, gravado na entrada dele no roster. */
+  clientKind?: string
   now: number
 }
 
@@ -202,6 +223,11 @@ export interface OwnerAdmitEvent {
   member: RosterMember
   members: RosterMember[]
   rosterVersion: number
+  /**
+   * Reentrada com prova de posse (Feature 7.2): peerId do fantasma que este
+   * membro substitui. Ja vem FORA de `members`.
+   */
+  replacedPeerId?: string
   now: number
 }
 
@@ -257,6 +283,8 @@ export interface LocalQualityEvent {
   inboundBitrateKbps: number | null
   /** O que ESTA maquina decodifica bem, anunciado de carona no mesmo tick. */
   decodes: VideoCodecId[]
+  /** Tipo deste cliente, de carona no mesmo tick (Feature 7.4). */
+  clientKind?: string
   now: number
 }
 
@@ -291,6 +319,14 @@ export function isOwner(state: RoomState): boolean {
 
 export function findMember(state: RoomState, peerId: string): RosterMember | undefined {
   return state.members.find((member) => member.peerId === peerId)
+}
+
+/**
+ * Membro que se declarou celular. `clientKind` ausente ou desconhecido (ex.:
+ * 'tablet') vale como desktop para as regras de midia.
+ */
+export function isMobileMember(member?: RosterMember): boolean {
+  return member?.clientKind === CLIENT_KIND_MOBILE
 }
 
 export function nicknameOf(state: RoomState, peerId: string): string {
@@ -452,6 +488,7 @@ function applyRoomCreated(state: RoomState, event: RoomCreatedEvent): ReducerRes
     joinedAt: event.now,
     isOwner: true
   }
+  if (event.clientKind !== undefined) self.clientKind = event.clientKind
   return {
     state: {
       ...createInitialState(event.selfPeerId, event.selfInstallId),
@@ -594,6 +631,10 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
 
     case 'TX_START': {
       if (!senderIsMember) return rejectFrom(state, from, senderIsMember, 'TX_START')
+      // Celular nunca transmite (RF-A20): TX_START dele e descartado por todos.
+      if (isMobileMember(findMember(state, from))) {
+        return rejectFrom(state, from, senderIsMember, 'TX_START')
+      }
       const payload = message.payload
       const videoCodec = isVideoCodecId(payload.videoCodec) ? payload.videoCodec : null
 
@@ -686,6 +727,7 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
         state: {
           ...state,
           transmissions,
+          mediaCuts: withoutKeys(state.mediaCuts, [transmission.txId]),
           selfWatchingTxId: stoppedWatched ? null : state.selfWatchingTxId
         },
         effects: [
@@ -722,9 +764,29 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
               ...state.decodeCapabilities,
               [from]: normalizeDecodeAnnouncement(message.payload.decodes)
             }
+      const announcedKind = message.payload.clientKind ?? null
+      const sender = findMember(state, from)
+      const effects: Effect[] = []
+      // Feature 7.4 passo 3: o CELULAR ja na sala avisa UMA vez quando um membro
+      // se revela antigo (primeiro QUALITY_UPDATE sem o campo, e sem o campo no
+      // roster). PC nunca mostra este aviso.
+      if (
+        announcedKind === null &&
+        state.clientKinds[from] !== null &&
+        sender !== undefined &&
+        sender.clientKind === undefined &&
+        isMobileMember(findMember(state, state.selfPeerId))
+      ) {
+        effects.push({
+          kind: 'showToast',
+          tone: 'warning',
+          text: `${sender.nickname} esta com o Zoi antigo; o video pode falhar.`
+        })
+      }
       return {
         state: {
           ...state,
+          clientKinds: { ...state.clientKinds, [from]: announcedKind },
           decodeCapabilities,
           quality: {
             ...state.quality,
@@ -736,8 +798,31 @@ function applyMessage(state: RoomState, event: MessageEvent): ReducerResult {
             }
           }
         },
-        effects: []
+        effects
       }
+    }
+
+    case 'MEDIA_CUT': {
+      if (!senderIsMember) return rejectFrom(state, from, senderIsMember, 'MEDIA_CUT')
+      const { txId, reason } = message.payload
+      const transmission = state.transmissions[txId]
+      // So o transmissor DAQUELE txId corta a copia (5c regra 3).
+      if (!transmission || transmission.peerId !== from) {
+        return {
+          state,
+          effects: [
+            {
+              kind: 'log',
+              level: 'warn',
+              text: transmission
+                ? `MEDIA_CUT rejeitado (remetente ${from} nao e o transmissor de ${txId})`
+                : `MEDIA_CUT de transmissao desconhecida (${txId})`,
+              counter: transmission ? 'reject:MEDIA_CUT' : 'ignore:MEDIA_CUT_unknown_tx'
+            }
+          ]
+        }
+      }
+      return { state: { ...state, mediaCuts: { ...state.mediaCuts, [txId]: reason } }, effects: [] }
     }
 
     case 'LEAVE': {
@@ -785,7 +870,12 @@ function rejectFrom(
   type: string
 ): ReducerResult {
   const effects: Effect[] = [
-    { kind: 'log', level: 'warn', text: `${type} rejeitado (remetente ${from} nao autorizado)` }
+    {
+      kind: 'log',
+      level: 'warn',
+      text: `${type} rejeitado (remetente ${from} nao autorizado)`,
+      counter: `reject:${type}`
+    }
   ]
   if (!senderIsMember) effects.push({ kind: 'closeConnection', peerId: from })
   return { state, effects }
@@ -993,6 +1083,9 @@ function applySnapshot(
     if (link) peerLinks[pending.peerId] = { ...link, status: 'up', lastSeenAt: now }
     if (!announcedPeers.includes(pending.peerId)) {
       announcedPeers.push(pending.peerId)
+      // Reentrada (Feature 7.2): o HELLO do celular de volta chegou antes do
+      // roster que troca o fantasma de mesmo installId; volta silenciosa.
+      if (isRejoinOf(state, nextMembers, pending.peerId)) continue
       effects.push({ kind: 'playSound', sound: 'entered' })
       effects.push({
         kind: 'showToast',
@@ -1019,6 +1112,7 @@ function applySnapshot(
     watching: withoutKeys(state.watching, removedPeerIds),
     quality: withoutKeys(state.quality, removedPeerIds),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, removedPeerIds),
+    clientKinds: withoutKeys(state.clientKinds, removedPeerIds),
     peerLinks,
     pendingHellos: stillPending,
     announcedPeers: change.announcedPeers
@@ -1047,6 +1141,22 @@ function applySnapshot(
 }
 
 /** Sons/toasts dirigidos por `lastChange` (tabela 5.A, AC-23 revisao 5). */
+/** `peerId` substitui, neste snapshot, um membro removido de mesmo installId. */
+function isRejoinOf(
+  previous: RoomState,
+  nextMembers: readonly RosterMember[],
+  peerId: string
+): boolean {
+  const target = nextMembers.find((member) => member.peerId === peerId)
+  if (!target) return false
+  return previous.members.some(
+    (member) =>
+      member.peerId !== peerId &&
+      member.installId === target.installId &&
+      !nextMembers.some((next) => next.peerId === member.peerId)
+  )
+}
+
 function effectsForChange(
   previous: RoomState,
   nextMembers: readonly RosterMember[],
@@ -1061,6 +1171,17 @@ function effectsForChange(
     case 'join': {
       if (announced.includes(targetPeerId)) return { effects: [], announcedPeers: announced }
       announced.push(targetPeerId)
+      // Reentrada (Feature 7.2): o fantasma de MESMO installId saiu neste mesmo
+      // snapshot. E a mesma pessoa voltando: nem "saiu" nem "entrou".
+      if (isRejoinOf(previous, nextMembers, targetPeerId)) {
+        const kept = new Set(nextMembers.map((member) => member.peerId))
+        return {
+          effects: [],
+          announcedPeers: announced.filter(
+            (peerId) => kept.has(peerId) || !previous.members.some((m) => m.peerId === peerId)
+          )
+        }
+      }
       const nickname =
         nextMembers.find((member) => member.peerId === targetPeerId)?.nickname ?? 'alguem'
       return {
@@ -1243,6 +1364,7 @@ function applyOwnerTimeout(state: RoomState, ownerPeerId: string, now: number): 
     watching: withoutKeys(state.watching, [ownerPeerId]),
     quality: withoutKeys(state.quality, [ownerPeerId]),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, [ownerPeerId]),
+    clientKinds: withoutKeys(state.clientKinds, [ownerPeerId]),
     peerLinks: withoutKeys(timedOut.peerLinks, [ownerPeerId])
   }
   return {
@@ -1289,6 +1411,10 @@ function applyQuarantineTick(state: RoomState, event: HelloQuarantineEvent): Red
 // --- acoes do dono ---------------------------------------------------------
 
 function applyOwnerAdmit(state: RoomState, event: OwnerAdmitEvent): ReducerResult {
+  const ghostPeerId = event.replacedPeerId
+  if (ghostPeerId !== undefined && findMember(state, ghostPeerId)) {
+    return applyOwnerAdmitReplacing(state, event, ghostPeerId)
+  }
   const members = markOwner(event.members, state.ownerPeerId ?? state.selfPeerId)
   const nextState: RoomState = {
     ...state,
@@ -1321,6 +1447,65 @@ function applyOwnerAdmit(state: RoomState, event: OwnerAdmitEvent): ReducerResul
     }
   ]
   if (!alreadyAnnounced) {
+    effects.push(
+      { kind: 'playSound', sound: 'entered' },
+      { kind: 'showToast', tone: 'success', text: `${event.member.nickname} entrou na sala.` }
+    )
+  }
+  return { state: nextState, effects }
+}
+
+/**
+ * Reentrada: o fantasma sai como em `removeMemberAsOwner`, mas SEM som/toast
+ * de "saiu" nem de "entrou" (e a mesma pessoa voltando), e com um unico
+ * ROSTER_UPDATE kind 'join'.
+ */
+function applyOwnerAdmitReplacing(
+  state: RoomState,
+  event: OwnerAdmitEvent,
+  ghostPeerId: string
+): ReducerResult {
+  const newPeerId = event.member.peerId
+  const members = markOwner(
+    event.members.filter((member) => member.peerId !== ghostPeerId),
+    state.ownerPeerId ?? state.selfPeerId
+  )
+  const { transmissions } = dropTransmissionsOf(state, [ghostPeerId])
+  const ghostAnnounced = state.announcedPeers.includes(ghostPeerId)
+  const announcedPeers = state.announcedPeers.filter((peerId) => peerId !== ghostPeerId)
+  if (!announcedPeers.includes(newPeerId)) announcedPeers.push(newPeerId)
+  const peerLinks = withoutKeys(state.peerLinks, [ghostPeerId])
+  peerLinks[newPeerId] = state.peerLinks[newPeerId] ?? {
+    peerId: newPeerId,
+    status: 'connecting',
+    since: event.now,
+    lastSeenAt: event.now
+  }
+  const nextState: RoomState = {
+    ...state,
+    rosterVersion: event.rosterVersion,
+    members,
+    transmissions,
+    watching: withoutKeys(state.watching, [ghostPeerId]),
+    quality: withoutKeys(state.quality, [ghostPeerId]),
+    decodeCapabilities: withoutKeys(state.decodeCapabilities, [ghostPeerId]),
+    clientKinds: withoutKeys(state.clientKinds, [ghostPeerId]),
+    peerLinks,
+    announcedPeers,
+    selfWatchingTxId: transmissions[state.selfWatchingTxId ?? ''] ? state.selfWatchingTxId : null
+  }
+  const effects: Effect[] = [
+    { kind: 'closeConnection', peerId: ghostPeerId },
+    {
+      kind: 'broadcast',
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: buildRosterUpdate(nextState, { kind: 'join', targetPeerId: newPeerId })
+      }
+    }
+  ]
+  // Fantasma que nunca foi anunciado (raro): a volta e a primeira aparicao.
+  if (!ghostAnnounced && !state.announcedPeers.includes(newPeerId)) {
     effects.push(
       { kind: 'playSound', sound: 'entered' },
       { kind: 'showToast', tone: 'success', text: `${event.member.nickname} entrou na sala.` }
@@ -1380,6 +1565,7 @@ function removeMemberAsOwner(
     watching: withoutKeys(state.watching, [peerId]),
     quality: withoutKeys(state.quality, [peerId]),
     decodeCapabilities: withoutKeys(state.decodeCapabilities, [peerId]),
+    clientKinds: withoutKeys(state.clientKinds, [peerId]),
     peerLinks: withoutKeys(state.peerLinks, [peerId]),
     announcedPeers: state.announcedPeers.filter((announced) => announced !== peerId),
     selfWatchingTxId: transmissions[state.selfWatchingTxId ?? ''] ? state.selfWatchingTxId : null
@@ -1558,6 +1744,8 @@ function applyLocalWatching(state: RoomState, event: LocalWatchingEvent): Reduce
   return {
     state: {
       ...state,
+      // Voltar a assistir um txId cortado limpa o aviso de corte dele.
+      mediaCuts: event.txId === null ? state.mediaCuts : withoutKeys(state.mediaCuts, [event.txId]),
       selfWatchingTxId: event.txId,
       watching: { ...state.watching, [state.selfPeerId]: event.txId }
     },
@@ -1582,7 +1770,8 @@ function applyLocalQuality(state: RoomState, event: LocalQualityEvent): ReducerR
             level: event.level,
             rttMs: event.rttMs,
             inboundBitrateKbps: event.inboundBitrateKbps,
-            decodes: event.decodes
+            decodes: event.decodes,
+            ...(event.clientKind !== undefined ? { clientKind: event.clientKind } : {})
           }
         }
       }

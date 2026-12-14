@@ -60,6 +60,19 @@ export function selectTransmission(txId: string | null): void {
   }, WATCHING_UPDATE_DEBOUNCE_MS)
 }
 
+/**
+ * "Tentar de novo" (W-b): cancela o debounce pendente e faz DOIS commits reais,
+ * `null` e depois `txId`, fora do debounce. O `null` solta a entrada local e faz
+ * o transmissor fechar a copia; o `txId` faz o transmissor chamar de novo.
+ */
+export function retryWatch(txId: string): void {
+  if (watchTimer !== null) clearTimeout(watchTimer)
+  watchTimer = null
+  useRoomStore.setState({ selectedTxId: txId })
+  session.watch(null)
+  session.watch(txId)
+}
+
 /** Liga a store aos servicos. Chamada UMA vez no bootstrap do app. */
 export function attachRoomStore(): () => void {
   const unsubscribeSession = session.subscribe((room) => {

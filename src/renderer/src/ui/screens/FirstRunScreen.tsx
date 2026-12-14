@@ -2,13 +2,18 @@
 import { useState, type CSSProperties, type FormEvent } from 'react'
 import { NICKNAME_MAX_LENGTH } from '@shared/ipc'
 import { session } from '../../services/session'
-import { useAppStore } from '../../store/app-store'
+import { useAppStore, type Route } from '../../store/app-store'
 import { Brand } from '../components/Brand'
 import { Button } from '../components/Button'
 import { TextInput } from '../components/TextInput'
 import { messageFromError, validateNickname } from '../validation'
 
-export function FirstRunScreen(): JSX.Element {
+export interface FirstRunScreenProps {
+  /** Para onde ir depois de salvar. PC: home; celular: direto para o codigo (RF-A03). */
+  nextRoute?: Route
+}
+
+export function FirstRunScreen({ nextRoute = 'home' }: FirstRunScreenProps = {}): JSX.Element {
   const setIdentity = useAppStore((state) => state.setIdentity)
   const setRoute = useAppStore((state) => state.setRoute)
   const installId = useAppStore((state) => state.installId)
@@ -30,7 +35,7 @@ export function FirstRunScreen(): JSX.Element {
       const nickname = settings.nickname ?? validation.nickname
       setIdentity({ nickname, installId: settings.installId || installId })
       session.setIdentity(nickname, settings.installId || installId)
-      setRoute('home')
+      setRoute(nextRoute)
     } catch (error) {
       setError(messageFromError(error, 'Nao foi possivel salvar o apelido.'))
     } finally {

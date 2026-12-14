@@ -1,7 +1,7 @@
 {
   "name": "zoi-da-goiaba",
   "productName": "Zói da Goiaba",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Compartilhamento de tela P2P entre amigos, sem servidor de midia.",
   "author": "Pontin",
   "license": "UNLICENSED",
@@ -23,9 +23,15 @@
     "test:watch": "vitest",
     "test:e2e": "electron-vite build && playwright test",
     "test:e2e:watchme": "electron-vite build && node scripts/e2e-watchme.mjs",
+    "test:e2e:leak": "electron-vite build && node scripts/e2e-leak.mjs",
     "icon": "node scripts/generate-icon.mjs",
     "audio:probe": "node scripts/audio-probe.mjs",
     "pointer:probe": "node scripts/pointer-probe.mjs",
+    "build:mobile": "node scripts/mobile-check-node.mjs && vite build --config vite.mobile.config.ts",
+    "preview:mobile": "vite preview --config vite.mobile.config.ts --port 4780 --strictPort",
+    "cap:sync": "npm run build:mobile && npx cap sync android",
+    "apk": "node scripts/mobile-check-node.mjs --android && npm run cap:sync && cd android && .\\gradlew.bat assembleRelease",
+    "apk:debug": "node scripts/mobile-check-node.mjs --android && npm run cap:sync && cd android && .\\gradlew.bat assembleDebug",
     "dist": "electron-vite build && electron-builder --win --publish never",
     "postinstall": "electron-builder install-app-deps"
   },
@@ -34,6 +40,12 @@
     "zoi-audio-capture": "file:native/zoi-audio-capture"
   },
   "devDependencies": {
+    "@capacitor/android": "9.2.0",
+    "@capacitor/app": "9.0.2",
+    "@capacitor/cli": "9.2.0",
+    "@capacitor/clipboard": "9.0.2",
+    "@capacitor/core": "9.2.0",
+    "@capacitor/preferences": "9.0.2",
     "@eslint/js": "9.39.5",
     "@playwright/test": "1.62.1",
     "@types/node": "22.20.1",

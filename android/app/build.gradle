@@ -1,0 +1,92 @@
+apply plugin: 'com.android.application'
+
+def androidxAppCompatVersion = rootProject.ext.androidxAppCompatVersion
+def androidxCoordinatorLayoutVersion = rootProject.ext.androidxCoordinatorLayoutVersion
+def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
+def junitVersion = rootProject.ext.junitVersion
+def androidxJunitVersion = rootProject.ext.androidxJunitVersion
+def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+
+// Versao unica com o app de PC: lida do package.json da raiz do repo.
+def zoiPackage = new groovy.json.JsonSlurper().parse(file('../../package.json'))
+def zoiVersionParts = zoiPackage.version.toString().tokenize('.-')
+def zoiVersionCode = zoiVersionParts[0].toInteger() * 10000 + zoiVersionParts[1].toInteger() * 100 + zoiVersionParts[2].toInteger()
+
+// Assinatura do release: chave PROPRIA do usuario, fora do repo, por variavel de
+// ambiente (so os NOMES aparecem aqui). Sem elas o release FALHA; nunca assina
+// release com a chave de debug.
+def zoiSigningEnvNames = ['ZOI_ANDROID_KEYSTORE_PATH', 'ZOI_ANDROID_KEYSTORE_PASSWORD', 'ZOI_ANDROID_KEY_ALIAS', 'ZOI_ANDROID_KEY_PASSWORD']
+def zoiSigningMissing = zoiSigningEnvNames.findAll { name ->
+    def value = System.getenv(name)
+    value == null || value.trim().isEmpty()
+}
+if (!zoiSigningMissing.contains('ZOI_ANDROID_KEYSTORE_PATH') && !new File(System.getenv('ZOI_ANDROID_KEYSTORE_PATH')).isFile()) {
+    zoiSigningMissing.add('ZOI_ANDROID_KEYSTORE_PATH (arquivo nao encontrado no caminho)')
+}
+
+android {
+    namespace = "com.pontin.zoidagoiaba"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "com.pontin.zoidagoiaba"
+        minSdkVersion rootProject.ext.minSdkVersion
+        // 0.5.2 -> 502
+        versionCode zoiVersionCode
+        versionName zoiPackage.version.toString()
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        release {
+            if (zoiSigningMissing.isEmpty()) {
+                storeFile new File(System.getenv('ZOI_ANDROID_KEYSTORE_PATH'))
+                storePassword System.getenv('ZOI_ANDROID_KEYSTORE_PASSWORD')
+                keyAlias System.getenv('ZOI_ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ZOI_ANDROID_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            // Sem a chave propria nao ha signingConfig (e o preReleaseBuild abaixo falha).
+            signingConfig zoiSigningMissing.isEmpty() ? signingConfigs.release : null
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+}
+
+// Todo build release (assembleRelease, bundleRelease) passa por preReleaseBuild.
+tasks.matching { it.name == 'preReleaseBuild' }.configureEach {
+    doFirst {
+        if (!zoiSigningMissing.isEmpty()) {
+            throw new GradleException("Assinatura do APK nao configurada: defina ZOI_ANDROID_KEYSTORE_PATH, ZOI_ANDROID_KEYSTORE_PASSWORD, ZOI_ANDROID_KEY_ALIAS e ZOI_ANDROID_KEY_PASSWORD (veja README, secao Celular). Faltando: " + zoiSigningMissing.join(', '))
+        }
+    }
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

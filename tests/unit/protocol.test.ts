@@ -5,6 +5,9 @@ import {
   isCursorEndPayload,
   isCursorMovePayload,
   isEnvelope,
+  isJoinRejectPayload,
+  isJoinRequestPayload,
+  isMediaCutPayload,
   isQualityUpdatePayload,
   isRosterMember,
   isRosterUpdatePayload,
@@ -35,6 +38,33 @@ describe('protocol / envelope', () => {
     expect(isEnvelope(envelope)).toBe(true)
   })
 
+  it('createEnvelope com seq inclui o campo e sem seq e identico ao de antes (D20)', () => {
+    expect(createEnvelope('PING', { seq: 3 }, 'p1', 1234, 7)).toEqual({
+      v: PROTOCOL_VERSION,
+      type: 'PING',
+      from: 'p1',
+      ts: 1234,
+      payload: { seq: 3 },
+      seq: 7
+    })
+    expect('seq' in createEnvelope('PING', { seq: 3 }, 'p1', 1234)).toBe(false)
+  })
+
+  it('validateEnvelope devolve seq valido e trata seq invalido como ausente (D20)', () => {
+    const base = createEnvelope('PING', { seq: 3 }, 'p1', 1234)
+    const ok = validateEnvelope({ ...base, seq: 42 }, 'p1')
+    expect(ok.ok && ok.seq).toBe(42)
+    const absent = validateEnvelope(base, 'p1')
+    expect(absent.ok && absent.seq).toBe(null)
+    for (const seq of ['5', 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 2]) {
+      const result = validateEnvelope({ ...base, seq }, 'p1')
+      expect(result.ok, `seq ${String(seq)}`).toBe(true)
+      expect(result.ok && result.seq, `seq ${String(seq)}`).toBe(null)
+    }
+    const extra = validateEnvelope({ ...base, seq: 2, futuro: 'x' }, 'p1')
+    expect(extra.ok).toBe(true)
+  })
+
   it('isEnvelope rejeita cascas invalidas', () => {
     expect(isEnvelope(null)).toBe(false)
     expect(isEnvelope([])).toBe(false)
@@ -45,8 +75,9 @@ describe('protocol / envelope', () => {
     expect(isEnvelope({ v: 1, type: 'PING', from: 'p', ts: 1 })).toBe(false)
   })
 
-  it('cobre todos os 17 tipos da secao 5.A', () => {
-    expect(MESSAGE_TYPES).toHaveLength(17)
+  it('cobre todos os 18 tipos da secao 5.A (17 + MEDIA_CUT do celular)', () => {
+    expect(MESSAGE_TYPES).toHaveLength(18)
+    expect(MESSAGE_TYPES).toContain('MEDIA_CUT')
     expect(MESSAGE_TYPES).toContain('JOIN_REQUEST')
     expect(MESSAGE_TYPES).toContain('OWNER_TRANSFER')
     expect(MESSAGE_TYPES).toContain('QUALITY_UPDATE')
@@ -63,7 +94,8 @@ describe('protocol / validateEnvelope (base da matriz 5c)', () => {
       ok: true,
       message: { type: 'HELLO', payload: { nickname: 'Leo', joinedAt: 5 } },
       from: 'p2',
-      ts: 99
+      ts: 99,
+      seq: null
     })
   })
 
@@ -273,7 +305,8 @@ describe('protocol / campos opcionais de codec', () => {
   })
 
   it('nenhum enum fechado do protocolo mudou', () => {
-    expect(MESSAGE_TYPES).toHaveLength(17)
+    // 18 = os 17 de antes + MEDIA_CUT (mobile-viewer, so enviado a celular).
+    expect(MESSAGE_TYPES).toHaveLength(18)
     expect(MESSAGE_TYPES).not.toContain('CODEC_HELLO')
     expect(PROTOCOL_VERSION).toBe(1)
   })
@@ -343,7 +376,8 @@ describe('protocol / mensagens de cursor', () => {
       ok: true,
       message: { type: 'CURSOR_MOVE', payload: move },
       from: 'p2',
-      ts: 7
+      ts: 7,
+      seq: null
     })
     const bad = createEnvelope('CURSOR_MOVE', { ...move, x: '0.3' } as never, 'p2', 7)
     expect(validateEnvelope(bad, 'p2')).toEqual({ ok: false, reason: 'invalid_payload' })
@@ -355,7 +389,8 @@ describe('protocol / mensagens de cursor', () => {
       ok: true,
       message: { type: 'CURSOR_END', payload: { txId: 'a' } },
       from: 'p2',
-      ts: 8
+      ts: 8,
+      seq: null
     })
   })
 
@@ -365,5 +400,110 @@ describe('protocol / mensagens de cursor', () => {
     // guard de payload, descarta so aquele envelope e NAO fecha a conexao.
     const envelope = { ...createEnvelope('CURSOR_MOVE', move, 'p2', 9), type: 'CURSOR_SOMETHING' }
     expect(validateEnvelope(envelope, 'p2')).toEqual({ ok: false, reason: 'unknown_type' })
+  })
+})
+
+// --- mobile-viewer Feature 7.1: campos aditivos (P1, P2, P7) -----------------
+
+describe('protocol / tipo de cliente e reentrada (aditivos)', () => {
+  const hash43 = 'A'.repeat(42) + '_'
+  const request = { nickname: 'Cel', memberPeerId: 'm-new', installId: 'i-cel' }
+
+  it('JOIN_REQUEST antigo (so os 3 campos) continua valido', () => {
+    expect(isJoinRequestPayload(request)).toBe(true)
+  })
+
+  it('JOIN_REQUEST aceita clientKind conhecido, desconhecido e ate 16 chars', () => {
+    expect(isJoinRequestPayload({ ...request, clientKind: 'mobile' })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, clientKind: 'tablet' })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, clientKind: 'x'.repeat(16) })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, clientKind: 'x'.repeat(17) })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, clientKind: 1 })).toBe(false)
+  })
+
+  it('JOIN_REQUEST: rejoinKeyHash so base64url de 43 chars', () => {
+    expect(isJoinRequestPayload({ ...request, rejoinKeyHash: hash43 })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, rejoinKeyHash: hash43 + 'A' })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, rejoinKeyHash: 'A'.repeat(42) + '=' })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, rejoinKeyHash: 'A'.repeat(42) + '+' })).toBe(false)
+  })
+
+  it('JOIN_REQUEST: rejoin com 1 a 2 provas bem formadas', () => {
+    const proof = { previousPeerId: 'm-old', key: hash43 }
+    expect(isJoinRequestPayload({ ...request, rejoin: [proof] })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, rejoin: [proof, proof] })).toBe(true)
+    expect(isJoinRequestPayload({ ...request, rejoin: [] })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, rejoin: [proof, proof, proof] })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, rejoin: [{ ...proof, previousPeerId: '' }] })).toBe(
+      false
+    )
+    expect(isJoinRequestPayload({ ...request, rejoin: [{ ...proof, key: 'curta' }] })).toBe(false)
+    expect(isJoinRequestPayload({ ...request, rejoin: proof })).toBe(false)
+  })
+
+  it('JOIN_REQUEST malformado nos campos novos vira invalid_payload no envelope', () => {
+    const envelope = createEnvelope('JOIN_REQUEST', { ...request, clientKind: 7 } as never, 'm-new', 1)
+    expect(validateEnvelope(envelope, 'm-new')).toEqual({ ok: false, reason: 'invalid_payload' })
+  })
+
+  it('RosterMember aceita os opcionais ausentes ou string e recusa outro tipo', () => {
+    expect(isRosterMember(member)).toBe(true)
+    expect(isRosterMember({ ...member, clientKind: 'mobile', rejoinKeyHash: hash43 })).toBe(true)
+    expect(isRosterMember({ ...member, clientKind: 'tablet' })).toBe(true)
+    expect(isRosterMember({ ...member, clientKind: 3 })).toBe(false)
+    expect(isRosterMember({ ...member, rejoinKeyHash: null })).toBe(false)
+  })
+
+  it('ROSTER_UPDATE de dono novo valida no guard ANTIGO (campos extras ignorados)', () => {
+    // Guard antigo = so os 5 campos obrigatorios; replicado aqui para provar a
+    // compat de cliente v0.5.2 com o roster novo.
+    const oldIsRosterMember = (value: Record<string, unknown>): boolean =>
+      typeof value['peerId'] === 'string' &&
+      typeof value['installId'] === 'string' &&
+      typeof value['nickname'] === 'string' &&
+      typeof value['joinedAt'] === 'number' &&
+      typeof value['isOwner'] === 'boolean'
+    expect(oldIsRosterMember({ ...member, clientKind: 'mobile', rejoinKeyHash: hash43 })).toBe(true)
+  })
+
+  it('MEDIA_CUT: txId nao vazio e reason string ate 32', () => {
+    expect(isMediaCutPayload({ txId: 't1', reason: 'sender_cpu' })).toBe(true)
+    expect(isMediaCutPayload({ txId: 't1', reason: 'r'.repeat(32) })).toBe(true)
+    expect(isMediaCutPayload({ txId: 't1', reason: 'r'.repeat(33) })).toBe(false)
+    expect(isMediaCutPayload({ txId: '', reason: 'sender_cpu' })).toBe(false)
+    expect(isMediaCutPayload({ txId: 't1' })).toBe(false)
+    const envelope = createEnvelope('MEDIA_CUT', { txId: 't1', reason: 'sender_cpu' }, 'tx', 3)
+    expect(validateEnvelope(envelope, 'tx')).toMatchObject({ ok: true })
+  })
+
+  it('envelope antigo (sem seq, sem campos novos) continua valido', () => {
+    const envelope = createEnvelope('JOIN_REQUEST', request, 'm-new', 1)
+    expect(envelope).toEqual({ v: 1, type: 'JOIN_REQUEST', from: 'm-new', ts: 1, payload: request })
+    expect(validateEnvelope(envelope, 'm-new')).toMatchObject({ ok: true, seq: null })
+  })
+})
+
+// --- mobile-viewer Feature 7.4: outdated_member e QUALITY_UPDATE.clientKind ---
+
+describe('protocol / regra de versao (7.4)', () => {
+  it('JOIN_REJECT outdated_member com e sem nicknames; limites de tamanho', () => {
+    expect(isJoinRejectPayload({ reason: 'outdated_member' })).toBe(true)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: ['Leo'] })).toBe(true)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: ['x'.repeat(25)] })).toBe(
+      false
+    )
+    expect(
+      isJoinRejectPayload({ reason: 'outdated_member', nicknames: Array(9).fill('a') })
+    ).toBe(false)
+    expect(isJoinRejectPayload({ reason: 'outdated_member', nicknames: [1] })).toBe(false)
+    expect(isJoinRejectPayload({ reason: 'room_full' })).toBe(true)
+  })
+
+  it('QUALITY_UPDATE aceita clientKind opcional ate 16 chars', () => {
+    const quality = { level: 'good', rttMs: 10, inboundBitrateKbps: null }
+    expect(isQualityUpdatePayload(quality)).toBe(true)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 'mobile' })).toBe(true)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 'x'.repeat(17) })).toBe(false)
+    expect(isQualityUpdatePayload({ ...quality, clientKind: 2 })).toBe(false)
   })
 })

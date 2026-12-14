@@ -86,6 +86,24 @@ export class SignalingError extends Error {
   }
 }
 
+/**
+ * O registro da porta em voo foi cancelado por um `closeDoor`/`destroy` (ou por
+ * um `openDoor` mais novo): nao e falha de sinalizacao e nao gera aviso (C3).
+ */
+export class DoorRegistrationCancelledError extends Error {
+  constructor() {
+    super('registro da porta cancelado')
+    this.name = 'DoorRegistrationCancelledError'
+  }
+}
+
+/** Registro da porta em voo (C3): o peer ainda nao abriu. */
+interface PendingDoor {
+  peer: Peer
+  generation: number
+  cancel(): void
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -102,6 +120,30 @@ function isUnregistered(peer: Peer | null): boolean {
   return peer.destroyed || peer.disconnected || !peer.open
 }
 
+/**
+ * Destroi o peer fechando ANTES cada conexao de cada par. Contorno do defeito
+ * do PeerJS 1.5.5: `_cleanupPeer` (bundler.mjs:1745-1756) percorre o MESMO
+ * array que `close()` encurta com `splice` via `_removeConnection`
+ * (bundler.mjs:1695-1703), entao com 2+ conexoes para o mesmo par o
+ * `destroy()` puro fecha so posicoes alternadas e perde as demais (PC e
+ * sockets UDP vivos). Aqui cada array e COPIADO antes de fechar; `close()` de
+ * conexao ja fechada e idempotente.
+ */
+export function destroyPeerSafely(peer: Peer): void {
+  if (peer.destroyed) return
+  const groups = Object.values(peer.connections as Record<string, Array<{ close(): void }>>)
+  for (const group of groups) {
+    for (const connection of [...group]) {
+      try {
+        connection.close()
+      } catch (error) {
+        console.warn('[peer] falha ao fechar conexao antes do destroy:', error)
+      }
+    }
+  }
+  peer.destroy()
+}
+
 function stamp(): string {
   return new Date().toISOString().slice(11, 23)
 }
@@ -115,6 +157,12 @@ export class PeerManager {
   private doorRecovering = false
   /** Serializa registro e recuperacao: dois registros paralelos se destruiriam. */
   private doorOperation: Promise<unknown> | null = null
+  /**
+   * Geracao da porta (C3): sobe em `closeDoor`, `destroy` e em todo `openDoor`.
+   * Registro de geracao velha e cancelado e nunca marca a porta como aberta.
+   */
+  private doorGeneration = 0
+  private pendingDoor: PendingDoor | null = null
   /** Descartes do contador de CANDIDATE na sinalizacao (diagnostico puro). */
   private disposeMemberSignaling: (() => void) | null = null
   private disposeDoorSignaling: (() => void) | null = null
@@ -135,6 +183,11 @@ export class PeerManager {
 
   get memberPeerId(): string {
     return this.memberPeer?.id ?? ''
+  }
+
+  /** Feature 9.1: o member peer esta registrado na sinalizacao AGORA. */
+  isMemberRegistered(): boolean {
+    return !isUnregistered(this.memberPeer)
   }
 
   /** Ha uma porta sob responsabilidade deste app (aberta ou em recuperacao). */
@@ -163,6 +216,10 @@ export class PeerManager {
       }
       const onError = (error: PeerError<string>): void => {
         peer.off('open', onOpen)
+        // C4: o peer abortado nunca e reaproveitado (a proxima tentativa sobe
+        // um novo) e nao fica com o WebSocket aberto.
+        if (this.memberPeer === peer) this.memberPeer = null
+        destroyPeerSafely(peer)
         reject(new SignalingError(error.type, error.message))
       }
       peer.once('open', onOpen)
@@ -218,10 +275,14 @@ export class PeerManager {
   async openDoor(code: string, mode: 'create' | 'takeover'): Promise<void> {
     this.closeDoor()
     this.doorCode = code
+    const generation = this.doorGeneration
     try {
-      await this.runDoorOperation(() => this.registerWithRetry(code, mode))
-      this.setDoorHealth('open')
+      await this.runDoorOperation(() => this.registerWithRetry(code, mode, generation))
+      if (generation === this.doorGeneration) this.setDoorHealth('open')
     } catch (error) {
+      // Cancelado por uma operacao mais nova: o estado da porta e DELA, nada a
+      // desfazer aqui (zerar `doorCode` ou recuperar estragaria o mais novo).
+      if (error instanceof DoorRegistrationCancelledError) throw error
       // Criacao que falha nao deixa porta pendurada: nao existe sala nenhuma.
       // No takeover a porta continua sendo responsabilidade deste app e a
       // verificacao periodica segue tentando reabri-la.
@@ -238,6 +299,7 @@ export class PeerManager {
 
   /** Libera a porta de forma DELIBERADA (transferencia de posse, saida da sala). */
   closeDoor(): void {
+    this.doorGeneration += 1
     this.doorCode = null
     this.disposeDoorPeer()
     this.setDoorHealth('closed')
@@ -348,13 +410,14 @@ export class PeerManager {
       clearInterval(this.healthTimer)
       this.healthTimer = null
     }
+    this.doorGeneration += 1
     this.doorCode = null
     this.disposeDoorPeer()
     this.setDoorHealth('closed')
     this.disposeMemberSignaling?.()
     this.disposeMemberSignaling = null
     if (this.memberPeer) {
-      this.memberPeer.destroy()
+      destroyPeerSafely(this.memberPeer)
       this.memberPeer = null
     }
   }
@@ -373,12 +436,19 @@ export class PeerManager {
   }
 
   private disposeDoorPeer(): void {
+    // So um registro de geracao VELHA e cancelado: `reopenDoor` chama este
+    // metodo sem mudar a geracao e nunca derruba um registro legitimo.
+    const pending = this.pendingDoor
+    if (pending !== null && pending.generation !== this.doorGeneration) {
+      this.pendingDoor = null
+      pending.cancel()
+    }
     this.disposeDoorSignaling?.()
     this.disposeDoorSignaling = null
     if (!this.doorPeer) return
     const peer = this.doorPeer
     this.doorPeer = null
-    peer.destroy()
+    destroyPeerSafely(peer)
   }
 
   private clearMemberReconnectTimer(): void {
@@ -435,37 +505,78 @@ export class PeerManager {
     }
   }
 
-  private async registerWithRetry(code: string, mode: 'create' | 'takeover'): Promise<void> {
+  private async registerWithRetry(
+    code: string,
+    mode: 'create' | 'takeover',
+    generation: number
+  ): Promise<void> {
     const doorId = toPeerId(code)
     const deadline = Date.now() + DOOR_REGISTER_RETRY_WINDOW_MS
 
     for (;;) {
-      if (this.disposing) return
+      // Lancar (nunca `return`): um `return` deixaria o `openDoor` antigo marcar
+      // a porta como aberta depois de um `closeDoor`.
+      this.throwIfDoorCancelled(generation)
       try {
-        await this.registerDoor(doorId)
+        await this.registerDoor(doorId, generation)
         return
       } catch (error) {
+        if (error instanceof DoorRegistrationCancelledError) throw error
         const isTaken = error instanceof SignalingError && error.type === 'unavailable-id'
         if (isTaken && mode === 'create') throw new RoomCodeUnavailableError(code)
         if (!isTaken || Date.now() >= deadline) throw error
         await delay(DOOR_REGISTER_RETRY_INTERVAL_MS)
+        this.throwIfDoorCancelled(generation)
       }
     }
   }
 
-  private registerDoor(doorId: string): Promise<void> {
+  private throwIfDoorCancelled(generation: number): void {
+    if (this.disposing || generation !== this.doorGeneration) {
+      throw new DoorRegistrationCancelledError()
+    }
+  }
+
+  private registerDoor(doorId: string, generation: number): Promise<void> {
     return new Promise((resolve, reject) => {
       const peer = this.createPeer(doorId)
+      let settled = false
+      const pending: PendingDoor = {
+        peer,
+        generation,
+        cancel: () => {
+          if (settled) return
+          settled = true
+          peer.off('open', onOpen)
+          peer.off('error', onError)
+          destroyPeerSafely(peer)
+          reject(new DoorRegistrationCancelledError())
+        }
+      }
+      this.pendingDoor = pending
+      const release = (): void => {
+        settled = true
+        if (this.pendingDoor === pending) this.pendingDoor = null
+      }
       const onOpen = (): void => {
+        if (settled) return
+        release()
         peer.off('error', onError)
+        if (generation !== this.doorGeneration || this.disposing || this.doorCode === null) {
+          destroyPeerSafely(peer)
+          reject(new DoorRegistrationCancelledError())
+          return
+        }
         this.doorPeer = peer
         this.attachDoorHandlers(peer)
         console.info(`[door ${stamp()}] porta registrada (${doorId})`)
         resolve()
       }
       const onError = (error: PeerError<string>): void => {
+        if (settled) return
+        release()
         peer.off('open', onOpen)
-        peer.destroy()
+        destroyPeerSafely(peer)
         reject(new SignalingError(error.type, error.message))
       }
       peer.once('open', onOpen)
@@ -505,6 +616,9 @@ export class PeerManager {
   /** Se a porta caiu, comeca (ou deixa seguir) o ciclo de recuperacao. */
   private ensureDoorHealthy(): void {
     if (this.disposing || this.doorCode === null || this.doorRecovering) return
+    // Registro ou takeover em voo: o tick de saude nao dispara recuperacao
+    // concorrente (que cancelaria ou duplicaria o registro).
+    if (this.pendingDoor !== null || this.doorOperation !== null) return
     if (!isUnregistered(this.doorPeer)) {
       this.setDoorHealth('open')
       return
@@ -520,10 +634,11 @@ export class PeerManager {
    */
   private async recoverDoor(): Promise<void> {
     this.doorRecovering = true
+    const generation = this.doorGeneration
     const startedAt = Date.now()
     let attempt = 0
     try {
-      while (!this.disposing && this.doorCode !== null) {
+      while (!this.disposing && this.doorCode !== null && generation === this.doorGeneration) {
         if (!isUnregistered(this.doorPeer)) {
           this.setDoorHealth('open')
           return
@@ -531,7 +646,7 @@ export class PeerManager {
         this.setDoorHealth(
           Date.now() - startedAt >= DOOR_RECOVERY_WARN_AFTER_MS ? 'failed' : 'recovering'
         )
-        if (await this.reopenDoor()) {
+        if (await this.reopenDoor(generation)) {
           this.setDoorHealth('open')
           console.info(`[door ${stamp()}] porta reaberta apos ${Date.now() - startedAt}ms`)
           return
@@ -541,11 +656,14 @@ export class PeerManager {
       }
     } finally {
       this.doorRecovering = false
+      // Saiu porque um `openDoor` mais novo assumiu: se ele falhar, a porta nao
+      // pode ficar fechada ate o proximo tick de saude.
+      if (generation !== this.doorGeneration && this.doorCode !== null) this.ensureDoorHealthy()
     }
   }
 
   /** Uma rodada: `reconnect()` no peer atual ou, falhando, um peer novo. */
-  private async reopenDoor(): Promise<boolean> {
+  private async reopenDoor(generation: number): Promise<boolean> {
     const peer = this.doorPeer
     if (peer && !peer.destroyed && peer.disconnected) {
       try {
@@ -559,14 +677,15 @@ export class PeerManager {
     }
 
     const code = this.doorCode
-    if (code === null || this.disposing) return false
+    if (code === null || this.disposing || generation !== this.doorGeneration) return false
     this.disposeDoorPeer()
     try {
       // Sempre "takeover": o servidor pode segurar o id antigo por alguns
       // segundos (mesma janela do risco R5).
-      await this.runDoorOperation(() => this.registerWithRetry(code, 'takeover'))
+      await this.runDoorOperation(() => this.registerWithRetry(code, 'takeover', generation))
       return true
     } catch (error) {
+      if (error instanceof DoorRegistrationCancelledError) return false
       console.warn('[door] nao foi possivel re-registrar a porta:', error)
       return false
     }

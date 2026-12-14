@@ -1601,6 +1601,26 @@ describe('room-state / TX_START idempotente (reanuncio de codec)', () => {
     expect(second.state.transmissions['tx2']?.videoCodec).toBe('AV1')
   })
 
+  it('D20 (RF-B22): TX_START repetido do mesmo remetente e mesmo pointers -> 0 som e 0 toast', () => {
+    const first = reduce(base(), txStart('owner', 'tx1', 'VP8')).state
+    const again = reduce(first, txStart('owner', 'tx1', 'VP8', 9_000))
+    expect(sounds(again.effects)).toEqual([])
+    expect(kinds(again.effects)).not.toContain('showToast')
+  })
+
+  it('D20 (RF-B22): WATCHING_UPDATE repetido com o mesmo valor -> 0 efeitos', () => {
+    const watching = (now: number): RoomEvent => ({
+      kind: 'MESSAGE',
+      from: 'outro',
+      now,
+      message: { type: 'WATCHING_UPDATE', payload: { watchingTxId: 'tx1' } }
+    })
+    const first = reduce(base(), watching(1_000)).state
+    const again = reduce(first, watching(2_000))
+    expect(again.effects).toEqual([])
+    expect(again.state.watching['outro']).toBe('tx1')
+  })
+
   it('txId conhecido vindo de OUTRO peer NAO vira atualizacao silenciosa', () => {
     const first = reduce(base(), txStart('owner', 'tx1', 'AV1')).state
     const forged = reduce(first, txStart('outro', 'tx1', 'VP8', 9_000))
@@ -1822,5 +1842,268 @@ describe('room-state / viewerPeerIdsOf', () => {
     const state = joinedState('me', [member('me', 1, true)], 'me')
     expect(viewerPeerIdsOf(state, 'zzz')).toEqual([])
     expect(viewerPeerIdsOf({ ...state, watching: { outro: null } }, 'A')).toEqual([])
+  })
+})
+
+// --- mobile-viewer Feature 7.2: reentrada substitui o fantasma ---------------
+
+describe('room-state / reentrada do celular (7.2)', () => {
+  const ghost: RosterMember = {
+    ...member('cel-old', 50),
+    installId: 'install-cel',
+    nickname: 'Cel',
+    clientKind: 'mobile',
+    rejoinKeyHash: 'H'.repeat(43)
+  }
+  const back: RosterMember = { ...ghost, peerId: 'cel-new', rejoinKeyHash: 'N'.repeat(43) }
+
+  it('OWNER_ADMIT com replacedPeerId tira o fantasma sem som, sem toast e fecha o link dele', () => {
+    const base = ownerState([member('owner', 0, true), member('pc-1', 10), ghost])
+    const state: RoomState = {
+      ...base,
+      watching: { 'cel-old': 'tx-1' },
+      quality: { 'cel-old': { level: 'good', rttMs: 5, inboundBitrateKbps: null, receivedAt: 1 } }
+    }
+    const members = [member('owner', 0, true), member('pc-1', 10), back]
+    const result = reduce(state, {
+      kind: 'OWNER_ADMIT',
+      member: back,
+      members,
+      rosterVersion: 4,
+      replacedPeerId: 'cel-old',
+      now: 500
+    })
+    expect(sounds(result.effects)).toEqual([])
+    expect(result.effects.some((effect) => effect.kind === 'showToast')).toBe(false)
+    expect(result.effects).toContainEqual({ kind: 'closeConnection', peerId: 'cel-old' })
+    const updates = broadcasts(result.effects)
+    expect(updates).toHaveLength(1)
+    expect(updates[0]).toMatchObject({
+      type: 'ROSTER_UPDATE',
+      payload: { lastChange: { kind: 'join', targetPeerId: 'cel-new' } }
+    })
+    expect(result.state.members.map((entry) => entry.peerId)).toEqual(['owner', 'pc-1', 'cel-new'])
+    expect(result.state.watching['cel-old']).toBeUndefined()
+    expect(result.state.quality['cel-old']).toBeUndefined()
+    expect(result.state.peerLinks['cel-old']).toBeUndefined()
+    expect(result.state.announcedPeers).toContain('cel-new')
+    expect(result.state.announcedPeers).not.toContain('cel-old')
+  })
+
+  it('PC membro recebendo o snapshot da troca: nem "saiu" nem "entrou"', () => {
+    const state = joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10), ghost], 'owner')
+    const withAnnounced: RoomState = { ...state, announcedPeers: ['owner', 'pc-1', 'cel-old'] }
+    const result = reduce(withAnnounced, {
+      kind: 'MESSAGE',
+      from: 'owner',
+      now: 2_000,
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: rosterUpdate({
+          rosterVersion: 4,
+          members: [member('owner', 0, true), member('pc-1', 10), back],
+          lastChange: { kind: 'join', targetPeerId: 'cel-new' }
+        })
+      }
+    })
+    expect(sounds(result.effects)).toEqual([])
+    expect(result.effects.some((effect) => effect.kind === 'showToast')).toBe(false)
+    expect(result.effects).toContainEqual({ kind: 'closeConnection', peerId: 'cel-old' })
+    expect(result.state.announcedPeers).toContain('cel-new')
+    expect(result.state.announcedPeers).not.toContain('cel-old')
+  })
+
+  it('entrada comum de outro installId no mesmo snapshot ainda toca "entrou"', () => {
+    const state = joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10)], 'owner')
+    const result = reduce(state, {
+      kind: 'MESSAGE',
+      from: 'owner',
+      now: 2_000,
+      message: {
+        type: 'ROSTER_UPDATE',
+        payload: rosterUpdate({
+          rosterVersion: 4,
+          members: [member('owner', 0, true), member('pc-1', 10), member('pc-2', 20)],
+          lastChange: { kind: 'join', targetPeerId: 'pc-2' }
+        })
+      }
+    })
+    expect(sounds(result.effects)).toEqual(['entered'])
+  })
+})
+
+// --- mobile-viewer Feature 7.3: celular nao transmite; MEDIA_CUT -------------
+
+describe('room-state / guardas do celular e MEDIA_CUT (7.3)', () => {
+  const cel: RosterMember = { ...member('cel', 30), clientKind: 'mobile' }
+  const start = (txId: string): ProtocolMessage => ({
+    type: 'TX_START',
+    payload: {
+      txId,
+      presetId: 'p1080_30',
+      hasAudio: true,
+      sourceKind: 'screen',
+      sourceLabel: 'Tela',
+      startedAt: 10
+    }
+  })
+  const base = (): RoomState =>
+    joinedState('pc-1', [member('owner', 0, true), member('pc-1', 10), member('pc-2', 20), cel], 'owner')
+  const withTx = (): RoomState =>
+    reduce(base(), { kind: 'MESSAGE', from: 'pc-2', message: start('tx-2'), now: 1_100 }).state
+
+  it('TX_START de membro mobile e descartado com log e contador, sem fechar o link', () => {
+    const result = reduce(base(), { kind: 'MESSAGE', from: 'cel', message: start('tx-cel'), now: 1_100 })
+    expect(result.state.transmissions['tx-cel']).toBeUndefined()
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', level: 'warn', counter: 'reject:TX_START' })
+    ])
+    expect(sounds(result.effects)).toEqual([])
+  })
+
+  it('TX_START de membro com clientKind desconhecido (tablet) segue como desktop', () => {
+    const state = joinedState(
+      'pc-1',
+      [member('owner', 0, true), member('pc-1', 10), { ...member('tab', 40), clientKind: 'tablet' }],
+      'owner'
+    )
+    const result = reduce(state, { kind: 'MESSAGE', from: 'tab', message: start('tx-tab'), now: 1_100 })
+    expect(result.state.transmissions['tx-tab']).toBeDefined()
+  })
+
+  it('MEDIA_CUT do transmissor do txId e gravado; TX_STOP e LOCAL_WATCHING limpam', () => {
+    const cut = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    }).state
+    expect(cut.mediaCuts).toEqual({ 'tx-2': 'sender_cpu' })
+    const watched = reduce(cut, { kind: 'LOCAL_WATCHING', txId: 'tx-2', now: 1_300 }).state
+    expect(watched.mediaCuts).toEqual({})
+    const stopped = reduce(cut, {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'TX_STOP', payload: { txId: 'tx-2', reason: 'manual' } },
+      now: 1_300
+    }).state
+    expect(stopped.mediaCuts).toEqual({})
+  })
+
+  it('MEDIA_CUT de quem NAO e o transmissor do txId e descartado com contador', () => {
+    const result = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'owner',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', counter: 'reject:MEDIA_CUT' })
+    ])
+  })
+
+  it('MEDIA_CUT para txId inexistente e ignorado com contador', () => {
+    const result = reduce(base(), {
+      kind: 'MESSAGE',
+      from: 'pc-2',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'nada', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(result.effects).toEqual([
+      expect.objectContaining({ kind: 'log', counter: 'ignore:MEDIA_CUT_unknown_tx' })
+    ])
+  })
+
+  it('MEDIA_CUT de fora do roster: rejeitado e o link fechado', () => {
+    const result = reduce(withTx(), {
+      kind: 'MESSAGE',
+      from: 'estranho',
+      message: { type: 'MEDIA_CUT', payload: { txId: 'tx-2', reason: 'sender_cpu' } },
+      now: 1_200
+    })
+    expect(result.state.mediaCuts).toEqual({})
+    expect(kinds(result.effects)).toEqual(['log', 'closeConnection'])
+  })
+})
+
+// --- mobile-viewer Feature 7.4: clientKinds pelo QUALITY_UPDATE --------------
+
+describe('room-state / sinal de versao por QUALITY_UPDATE (7.4)', () => {
+  const quality = (clientKind?: string): ProtocolMessage => ({
+    type: 'QUALITY_UPDATE',
+    payload: {
+      level: 'good',
+      rttMs: 10,
+      inboundBitrateKbps: null,
+      ...(clientKind !== undefined ? { clientKind } : {})
+    }
+  })
+  const room = (selfKind?: string): RoomState =>
+    joinedState(
+      'me',
+      [
+        member('owner', 0, true),
+        { ...member('me', 1), ...(selfKind !== undefined ? { clientKind: selfKind } : {}) },
+        member('velho', 2)
+      ],
+      'owner'
+    )
+
+  it('grava string (cliente novo) ou null (QUALITY_UPDATE sem o campo)', () => {
+    const novo = reduce(room(), { kind: 'MESSAGE', from: 'velho', message: quality('desktop'), now: 2 })
+    expect(novo.state.clientKinds).toEqual({ velho: 'desktop' })
+    const antigo = reduce(room(), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(antigo.state.clientKinds).toEqual({ velho: null })
+  })
+
+  it('celular avisa UMA vez quando um membro se revela antigo; PC nunca avisa', () => {
+    const first = reduce(room('mobile'), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(first.effects).toEqual([
+      {
+        kind: 'showToast',
+        tone: 'warning',
+        text: 'velho esta com o Zoi antigo; o video pode falhar.'
+      }
+    ])
+    const second = reduce(first.state, { kind: 'MESSAGE', from: 'velho', message: quality(), now: 3 })
+    expect(second.effects).toEqual([])
+    const pc = reduce(room('desktop'), { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 })
+    expect(pc.effects).toEqual([])
+  })
+
+  it('LOCAL_QUALITY anuncia o clientKind proprio no broadcast', () => {
+    const result = reduce(room(), {
+      kind: 'LOCAL_QUALITY',
+      level: 'good',
+      rttMs: 5,
+      inboundBitrateKbps: null,
+      decodes: ['VP8'],
+      clientKind: 'desktop',
+      now: 2
+    })
+    expect(broadcasts(result.effects)[0]).toMatchObject({
+      type: 'QUALITY_UPDATE',
+      payload: { clientKind: 'desktop', decodes: ['VP8'] }
+    })
+  })
+
+  it('QUALITY_UPDATE de fora do roster nao grava clientKinds', () => {
+    const result = reduce(room(), { kind: 'MESSAGE', from: 'estranho', message: quality(), now: 2 })
+    expect(result.state.clientKinds).toEqual({})
+  })
+
+  it('membro removido pelo dono leva junto a entrada de clientKinds', () => {
+    const owner = ownerState([member('owner', 0, true), member('velho', 2)])
+    const known = reduce(owner, { kind: 'MESSAGE', from: 'velho', message: quality(), now: 2 }).state
+    expect(known.clientKinds).toEqual({ velho: null })
+    const left = reduce(known, {
+      kind: 'MESSAGE',
+      from: 'velho',
+      message: { type: 'LEAVE', payload: {} },
+      now: 3
+    }).state
+    expect(left.clientKinds).toEqual({})
   })
 })

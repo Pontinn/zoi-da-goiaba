@@ -7,6 +7,8 @@ export const IPC = {
   captureListSources: 'capture:list-sources',
   captureSelectSource: 'capture:select-source',
   appGetVersion: 'app:get-version',
+  appCloseRequested: 'app:close-requested',
+  appCloseReady: 'app:close-ready',
   logsOpenFolder: 'logs:open-folder',
   updateCheck: 'update:check',
   updateInstall: 'update:install',
@@ -106,6 +108,8 @@ export type AudioExclusionUnavailableReason =
   | 'worker-spawn-failed'
   /** O probe ou a ativacao do WASAPI devolveu erro. */
   | 'activation-failed'
+  /** Viewer movel: nao existe captura de audio no celular (mobile-bridge). */
+  | 'mobile'
 
 export type AudioExclusionStartResult =
   | { mode: 'process-exclusion'; sampleRate: 48000; channels: 2; captureId: string }
@@ -206,6 +210,13 @@ export interface ZoiApi {
   }
   app: {
     getVersion(): Promise<string>
+    /**
+     * O usuario fechou a janela: o renderer sai da sala e responde com
+     * `confirmClose`. Retorna a funcao de descarte.
+     */
+    onCloseRequested(listener: () => void): () => void
+    /** Avisa o main que a saida terminou e a janela pode fechar. */
+    confirmClose(): void
   }
   logs: {
     /**

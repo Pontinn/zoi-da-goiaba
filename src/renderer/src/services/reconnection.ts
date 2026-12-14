@@ -78,6 +78,29 @@ export class ReconnectionManager {
     return this.links.get(peerId)?.phase ?? null
   }
 
+  /** Instante do ultimo PONG recebido do par (Feature 9.1, saude pos-resume). */
+  lastPongAt(peerId: string): number | null {
+    return this.links.get(peerId)?.lastPongAt ?? null
+  }
+
+  /**
+   * Feature 9.1 (W2): volta do segundo plano. Com timers CONGELADOS o primeiro
+   * tick veria `now - lastPongAt` enorme num link `up` e o derrubaria sem nem
+   * mandar PING. Aqui so os links `up` ganham carencia (`lastPongAt =
+   * resumedAt`) e PING imediato (`lastPingAt = 0`), com um tick na hora. Link
+   * ja em `reconnecting`/`unreachable` nao e tocado.
+   */
+  refreshAfterResume(resumedAt: number): void {
+    let touched = false
+    for (const link of this.links.values()) {
+      if (link.phase !== 'up') continue
+      link.lastPongAt = resumedAt
+      link.lastPingAt = 0
+      touched = true
+    }
+    if (touched) this.tick()
+  }
+
   /** O DataChannel do par abriu. */
   markOpen(peerId: string): void {
     const now = this.now()

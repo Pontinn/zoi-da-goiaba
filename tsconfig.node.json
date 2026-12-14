@@ -25,11 +25,18 @@
   },
   "include": [
     "electron.vite.config.ts",
+    "vite.mobile.config.ts",
+    "capacitor.config.ts",
     "vitest.config.ts",
     "playwright.config.ts",
     "src/main/**/*.ts",
     "src/preload/**/*.ts",
     "src/shared/**/*.ts",
-    "tests/e2e/**/*.ts"
+    "tests/e2e/**/*.ts",
+    "tests/unit/close-handshake.test.ts",
+    "tests/unit/net-probe-udp-rule.test.ts",
+    "tests/unit/build-artifacts.test.ts",
+    "tests/unit/secrets-scan.test.ts",
+    "tests/unit/webview-gate.test.ts"
   ]
 }

@@ -1,0 +1,305 @@
+/*
+ * Ajustes do celular (SPEC Sprints 10 e 11). Importado DEPOIS das folhas do
+ * tema: so mexe em tamanho, espacamento e layout. Nenhuma cor ou fonte nova.
+ */
+
+/*
+ * Area segura nos QUATRO lados (targetSdk 37 forca edge-to-edge). O
+ * `--zoi-test-inset-<lado>` so existe para o harness simular recortes.
+ */
+.z-app {
+  box-sizing: border-box;
+  height: 100%;
+  overflow: hidden;
+  padding: max(env(safe-area-inset-top), var(--zoi-test-inset-top, 0px))
+    max(env(safe-area-inset-right), var(--zoi-test-inset-right, 0px))
+    max(env(safe-area-inset-bottom), var(--zoi-test-inset-bottom, 0px))
+    max(env(safe-area-inset-left), var(--zoi-test-inset-left, 0px));
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Alvos de toque de 44 px (UISPEC 5, lista fechada). */
+.z-app .z-icon-btn {
+  width: 44px;
+  height: 44px;
+}
+
+.z-app .z-btn,
+.z-app .z-btn--sm {
+  min-height: 44px;
+}
+
+/* --- Telas pre-sala em coluna unica ------------------------------------- */
+
+.z-app .z-shell__topbar {
+  padding: var(--space-3) var(--space-4);
+}
+
+.z-app .z-shell__center {
+  padding: var(--space-4) var(--space-4) var(--space-6);
+}
+
+/* Teclado virtual aberto: o centro nao empurra o campo para fora. */
+@media (max-height: 520px) and (orientation: portrait) {
+  .z-app .z-shell__center {
+    justify-content: flex-start;
+  }
+}
+
+/* --- Home do celular ----------------------------------------------------- */
+
+.z-mhome__body {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding: var(--space-2) var(--space-4) var(--space-6);
+  min-height: 0;
+}
+
+.z-mhome__hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-4);
+  text-align: center;
+  margin: auto 0;
+}
+
+.z-mhome .z-hero__art {
+  width: min(60vw, 32vh);
+  height: min(60vw, 32vh);
+}
+
+.z-mhome .z-hero__goiaba {
+  will-change: auto;
+}
+
+.z-mhome__bottom {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.z-mhome .z-action {
+  min-height: 112px;
+  width: 100%;
+}
+
+.z-mhome__version {
+  align-self: center;
+  padding: var(--space-2) var(--space-4);
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Paisagem fora do player (lock ignorado pelo aparelho): continua operavel. */
+@media (orientation: landscape) {
+  .z-mhome__body {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  .z-mhome .z-hero__art {
+    width: 28vh;
+    height: 28vh;
+  }
+
+  .z-mhome__bottom {
+    max-width: 360px;
+  }
+}
+
+/* --- Entrar por codigo --------------------------------------------------- */
+
+.z-app .z-code-row .z-icon-btn {
+  width: 46px;
+  height: 46px;
+}
+
+/* --- Modal no celular ---------------------------------------------------- */
+
+.z-app .z-modal {
+  max-height: calc(100% - var(--space-8));
+  overflow-y: auto;
+}
+
+/* --- Sala do celular (11.2): retrato, topbar fixa, lista rola ----------- */
+
+.z-mroom {
+  overflow: hidden;
+}
+
+.z-mroom__topbar {
+  flex: none;
+  border-bottom: 1px solid var(--border);
+}
+
+.z-app .z-room__code .z-icon-btn {
+  width: 44px;
+  height: 44px;
+}
+
+.z-mroom__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-4);
+}
+
+.z-mroom__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.z-mroom__section {
+  font-size: var(--text-secondary-size);
+  color: var(--text-secondary);
+}
+
+.z-mstream {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 56px;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.z-mstream:active {
+  background: var(--bg-hover);
+}
+
+.z-mstream__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.z-mstream__viewers {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-size: var(--text-secondary-size);
+  color: var(--text-secondary);
+}
+
+.z-mroom__participants {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.z-mroom__toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.z-mroom .z-empty {
+  flex: none;
+  padding: var(--space-8) var(--space-4);
+}
+
+/* --- Aviso em retrato (11.3 passo 6) ------------------------------------ */
+
+.z-mnotice {
+  align-items: center;
+  text-align: center;
+}
+
+.z-mnotice__text {
+  margin: 0;
+  color: var(--text-primary);
+}
+
+/* --- Player do celular (11.3): video por baixo dos recortes -------------- */
+
+.z-mplayer {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: #000000;
+}
+
+.z-mplayer__video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000000;
+  display: block;
+}
+
+/* Controles DENTRO da area segura; o video fica por baixo dos recortes. */
+.z-mplayer__controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: max(var(--space-2), env(safe-area-inset-top), var(--zoi-test-inset-top, 0px))
+    max(var(--space-3), env(safe-area-inset-right), var(--zoi-test-inset-right, 0px))
+    var(--space-6)
+    max(var(--space-3), env(safe-area-inset-left), var(--zoi-test-inset-left, 0px));
+  background: linear-gradient(to bottom, #000000d9, #00000000);
+  color: #ffffff;
+  transition: opacity var(--dur-enter) var(--ease);
+}
+
+.z-mplayer__controls[data-visible='false'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.z-mplayer__controls .z-icon-btn {
+  color: #ffffff;
+}
+
+.z-mplayer__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.z-mplayer__unlock {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}

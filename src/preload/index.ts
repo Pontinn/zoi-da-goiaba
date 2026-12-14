@@ -40,7 +40,17 @@ const api: ZoiApi = {
       ipcRenderer.invoke(IPC.captureSelectSource, request)
   },
   app: {
-    getVersion: (): Promise<string> => ipcRenderer.invoke(IPC.appGetVersion)
+    getVersion: (): Promise<string> => ipcRenderer.invoke(IPC.appGetVersion),
+    onCloseRequested: (listener: () => void): (() => void) => {
+      const handler = (): void => listener()
+      ipcRenderer.on(IPC.appCloseRequested, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC.appCloseRequested, handler)
+      }
+    },
+    confirmClose: (): void => {
+      ipcRenderer.send(IPC.appCloseReady)
+    }
   },
   logs: {
     openFolder: (): Promise<void> => ipcRenderer.invoke(IPC.logsOpenFolder)
