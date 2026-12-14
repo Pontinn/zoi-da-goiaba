@@ -127,6 +127,7 @@ Cada som do app é inspirado em um jogo que o criador gosta:
 | v0.5.0 | Qualidade de áudio (correção de estalos, captura por aplicativo em todos os dispositivos de saída, avisos mais claros) e diagnóstico de áudio nos logs |
 | v0.5.1 | Novos efeitos sonoros do app, inspirados em jogos (World of Warcraft, Dark Souls, Resident Evil, Baldur's Gate e Deadlock), substituindo os gravados na boca pelo criador |
 | v0.5.2 | Botão para colar o código da sala na tela de entrar, sem precisar de Ctrl+V |
+| v0.6.0 | Versão em andamento, mas utilizável: app de celular Android (só para assistir), correção do vazamento de portas de rede, saída limpa ao fechar a janela e correção de transmissões ao vivo que às vezes não apareciam para quem entrava na sala |
 
 A versão instalada aparece nas configurações do app. Detalhes de cada release em
 [Releases](https://github.com/Pontinn/zoi-da-goiaba/releases).
@@ -141,6 +142,26 @@ A versão instalada aparece nas configurações do app. Detalhes de cada release
    depois em **Executar assim mesmo**.
 
 Requer Windows 10 ou 11.
+
+### App de celular (Android)
+
+A partir da v0.6.0 existe um app Android para **assistir** às transmissões. Ele
+não transmite e não manda ponteiro.
+
+1. Na página de [Releases](https://github.com/Pontinn/zoi-da-goiaba/releases),
+   baixe no celular o arquivo `ZoiDaGoiaba-0.6.0-android-debug.apk`.
+2. Abra o arquivo e permita a instalação de fontes desconhecidas quando o
+   Android pedir (não há loja).
+3. Requer Android 10 ou mais recente.
+
+Todos os PCs da sala precisam estar na v0.6.0: se algum PC estiver com versão
+antiga, o celular recusa a sala e avisa quem precisa atualizar. O app fica em pé
+em todas as telas e deita só no player.
+
+> **Versão em andamento.** A v0.6.0 é utilizável, mas ainda não é a versão
+> final do app de celular: uma versão mais polida e totalmente testada vem a
+> seguir. Este APK é assinado com a chave de debug, então, para instalar a
+> próxima versão, será preciso desinstalar este app e instalar de novo (uma vez só).
 
 ## Como usar
 
